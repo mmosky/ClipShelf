@@ -1,0 +1,413 @@
+import SwiftUI
+import AppKit
+// Use the property wrapper explicitly on Command Line Tools without the SwiftUI macro plug-in.
+private typealias LocalState<T> = SwiftUI.State<T>
+
+// Restrict manual window movement to the grip so the search field, selectable
+// text and sliders retain their native drag gestures.
+private struct WindowGrip: NSViewRepresentable {
+    final class GripView: NSView {
+        private var offset: NSPoint?
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func mouseDown(with event: NSEvent) {
+            offset = event.locationInWindow
+            NSCursor.closedHand.set()
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard let window, let offset else { return }
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            var frame = window.frame
+            frame.origin = NSPoint(x: pointer.x - offset.x, y: pointer.y - offset.y)
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) {
+                let area = screen.visibleFrame
+                frame.origin.y = min(area.maxY - frame.height, max(area.minY + bounds.height - frame.height, frame.minY))
+            }
+            window.setFrameOrigin(frame.origin)
+        }
+        override func mouseUp(with event: NSEvent) {
+            offset = nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    func makeNSView(context: Context) -> GripView {
+        let grip = GripView()
+        grip.toolTip = "拖动以移动窗口"
+        grip.setAccessibilityLabel("拖动窗口")
+        return grip
+    }
+    func updateNSView(_ nsView: GripView, context: Context) {}
+}
+
+struct ShelfView: View {
+    @ObservedObject var m: Shelf
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var body: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(.secondary.opacity(0.48))
+                .frame(width: 40, height: 4)
+                .frame(maxWidth: .infinity, minHeight: 22)
+                .overlay { WindowGrip() }
+            switch m.page {
+            case .locked: Unlock(m: m)
+            case .history: History(m: m)
+            case .settings: Preferences(m: m)
+            }
+            if !m.message.isEmpty {
+                HStack {
+                    Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+                    Text(m.message).font(.callout).lineLimit(2)
+                    Spacer()
+                    Button("关闭", systemImage: "xmark") { m.message = "" }.labelStyle(.iconOnly).buttonStyle(.plain)
+                }.padding(.horizontal, 23).padding(.bottom, 16)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            // Keep the glass and adjustable tint behind the fully opaque controls.
+            let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+            let surface = Color(nsColor: .windowBackgroundColor.withAlphaComponent(1))
+            Color.clear
+                .glassEffect(.clear, in: shape)
+                .overlay(shape.fill(surface.opacity(reduceTransparency ? 1 : m.backgroundOpacity)))
+                .allowsHitTesting(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            m.trust = AXIsProcessTrusted()
+            m.permission = NSPasteboard.general.accessBehavior
+            if !m.busy { m.refreshTouch() }
+        }
+    }
+}
+
+private struct Unlock: View {
+    @ObservedObject var m: Shelf
+    @LocalState private var confirmEnrollment = false
+    var body: some View {
+        VStack(spacing: 17) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 86, height: 86)
+            Text(m.busy ? "ClipShelf" : "已锁定").font(.title.weight(.semibold))
+            if m.busy {
+                ProgressView().controlSize(.small)
+            } else if m.touchEnabled {
+                Button("使用 Touch ID 解锁", systemImage: "touchid") { m.unlock(.touch) }
+                    .buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+                    .disabled(!m.touchAvailable)
+                if !m.touchAvailable { Text("Touch ID 暂不可用").font(.callout) }
+                Button("使用钥匙串恢复…") { m.unlock(.recover) }.buttonStyle(.link)
+                    .help("通过系统身份验证后，读取原钥匙串密钥")
+            } else if m.touchAvailable && !m.fresh {
+                Button("启用 Touch ID…", systemImage: "touchid") { confirmEnrollment = true }
+                    .buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+                Button("仅用钥匙串解锁") { m.unlock(.login) }.buttonStyle(.link)
+            } else {
+                Button("使用钥匙串解锁",systemImage:"key.fill") { m.unlock(.login) }
+                    .buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert("启用 Touch ID？", isPresented: $confirmEnrollment) {
+            Button("取消", role: .cancel) {}
+            Button("继续") { m.unlock(.enableTouch) }
+        } message: {
+            Text("首次设置要先读取原密钥，macOS 可能要求登录钥匙串密码。随后验证指纹。原钥匙串项目会保留用于恢复。")
+        }
+    }
+}
+
+private struct Thumbnail: View {
+    let clip: Clip
+    let side: Int
+    @LocalState private var cg: CGImage?
+    var body: some View {
+        Group {
+            if let cg {
+                Image(decorative: cg, scale: 1).resizable().scaledToFit()
+            } else {
+                Image(systemName: clip.body.kind.icon).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: clip.id) {
+            cg = nil
+            guard case .image(let data,_) = clip.body else { return }
+            let n = side
+            let result = await Task.detached(priority: .userInitiated) { Imaging.thumbnail(data, maxSide: n) }.value
+            if !Task.isCancelled { cg = result }
+        }
+    }
+}
+
+private struct Row: View {
+    let clip: Clip
+    let active: Bool
+    let index: Int
+    @LocalState private var over = false
+    private var tint: Color {
+        switch clip.body.kind { case .text: return .blue; case .files: return .orange; case .image: return .teal }
+    }
+    var body: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9).fill(tint.opacity(0.12))
+                if clip.body.kind == .image {
+                    Thumbnail(clip: clip, side: 90).clipShape(.rect(cornerRadius: 8))
+                } else {
+                    Image(systemName: clip.body.kind.icon).font(.system(size: 16, weight: .medium)).foregroundStyle(tint)
+                }
+            }.frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(clip.title).font(.system(size: 15,weight: .medium)).foregroundStyle(.primary).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(clip.source).lineLimit(1)
+                    Text("·")
+                    Text(PanelLayout.timeLabel(clip.date))
+                        .monospacedDigit().lineLimit(1).fixedSize()
+                        .help(clip.date.formatted(date: .abbreviated, time: .standard))
+                }.font(.system(size: 12)).foregroundStyle(.primary.opacity(0.78))
+            }
+            Spacer(minLength: 1)
+            if clip.pinned { Image(systemName: "pin.fill").foregroundStyle(.orange).font(.caption) }
+            if index < 9 && (active || over) {
+                Text("⌘" + String(index+1)).font(.callout.monospacedDigit()).foregroundStyle(.primary.opacity(0.78))
+            }
+        }.padding(.horizontal, 10).frame(height: 56)
+        .background(active ? Color.accentColor.opacity(0.20) : Color.primary.opacity(over ? 0.065 : 0), in: .rect(cornerRadius: 13))
+        .contentShape(Rectangle()).onHover { over = $0 }
+    }
+}
+
+private struct Preview: View {
+    let clip: Clip
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Group {
+                switch clip.body {
+                case .text(let text):
+                    ScrollView {
+                        Text(String(text.prefix(16000))).font(.system(size: 15)).lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                        if text.utf8.count > 16000 && text.count > 16000 { Text("预览已截断").font(.callout).help("复制或粘贴时使用全文") }
+                    }
+                case .image:
+                    Thumbnail(clip: clip, side: 1000).frame(maxWidth: .infinity,maxHeight: .infinity)
+                    if !clip.ocr.isEmpty {
+                        Text(clip.ocr).lineLimit(3).textSelection(.enabled).font(.body).foregroundStyle(.primary.opacity(0.85))
+                    }
+                case .files(let paths):
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(paths.indices, id: \.self) { i in
+                                let url = URL(fileURLWithPath: paths[i])
+                                Label {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(url.lastPathComponent).fontWeight(.medium).lineLimit(2)
+                                        Text(url.deletingLastPathComponent().path).font(.callout).foregroundStyle(.primary.opacity(0.78)).lineLimit(2).truncationMode(.middle)
+                                    }
+                                } icon: { Image(systemName: "doc.fill").foregroundStyle(.orange).font(.title2) }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            Divider()
+            HStack {
+                Image(systemName: clip.body.kind.icon).accessibilityLabel(clip.body.kind.rawValue)
+                Text(clip.date.formatted(date: .abbreviated, time: .shortened)).lineLimit(1)
+                Spacer()
+                if case .files(let paths) = clip.body { Text("\(paths.count) 个项目") }
+                else { Text(ByteCountFormatter.string(fromByteCount: Int64(clip.body.size), countStyle: .file)) }
+            }.font(.callout).foregroundStyle(.primary.opacity(0.8))
+        }
+        .padding(17).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.background.opacity(0.37), in: .rect(cornerRadius: 17))
+    }
+}
+
+private struct History: View {
+    @ObservedObject var m: Shelf
+    @FocusState private var typing: Bool
+    private var bar: some View {
+        HStack(spacing: 13) {
+            Image(systemName: "magnifyingglass").font(.system(size: 21)).foregroundStyle(.secondary)
+            TextField("搜索剪贴板", text: $m.query, prompt: Text("搜索剪贴板").foregroundStyle(.primary.opacity(0.72)))
+                .textFieldStyle(.plain).font(.system(size: 19)).focused($typing)
+                .disableAutocorrection(true)
+                .help("搜索文本、图片文字、文件名或来源")
+            if !m.query.isEmpty {
+                Button("清空",systemImage: "xmark.circle.fill") { m.query = ""; typing = true }.labelStyle(.iconOnly).buttonStyle(.plain)
+            }
+            Button(m.paused ? "继续记录" : "暂停记录",systemImage: m.paused ? "play.fill" : "pause.fill") { m.paused.toggle() }
+                .labelStyle(.iconOnly).buttonStyle(.glass).help(m.paused ? "继续记录" : "暂停记录")
+            Button("设置",systemImage: "gearshape") { m.page = .settings; m.message = "" }
+                .labelStyle(.iconOnly).buttonStyle(.glass).help("设置 ⌘,")
+        }.padding(.horizontal,22).padding(.bottom,14)
+    }
+    private var filters: some View {
+        HStack(spacing: 10) {
+            Picker("类型", selection: $m.filter) {
+                Text("全部").tag(Kind?.none)
+                ForEach(Kind.allCases, id: \.self) { kind in Text(kind.rawValue).tag(Optional(kind)) }
+            }.labelsHidden().pickerStyle(.segmented).frame(width: 262)
+            Toggle(isOn: $m.onlyPinned) { Label("置顶",systemImage: "pin.fill") }.toggleStyle(.button).controlSize(.small)
+            Spacer()
+            if !m.shortcutOK {
+                Button("快捷键冲突") { m.page = .settings }
+            } else if m.paused {
+                Text("已暂停").foregroundStyle(.orange)
+            } else if m.permission == .ask || m.permission == .alwaysDeny {
+                Button("允许读取剪贴板…") { m.page = .settings }
+            }
+        }.padding(.horizontal,21).padding(.bottom,12)
+    }
+    private func records(_ list: [Clip]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, clip in
+                        Row(clip: clip, active: m.selection == clip.id, index: i)
+                            .onTapGesture(count: 2) { m.deliver?(clip,false) }
+                            .onTapGesture { m.selection = clip.id; typing = true }
+                            .contextMenu {
+                                Button("复制") { m.deliver?(clip,true) }
+                                Button(clip.pinned ? "取消置顶" : "置顶") { m.pin(clip) }
+                                Divider()
+                                Button("删除",role:.destructive) { m.delete(clip) }
+                            }.id(clip.id)
+                    }
+                }.padding(.horizontal, 5)
+            }.onChange(of: m.selection) { if let id = m.selection { proxy.scrollTo(id) } }
+            .onChange(of: m.focus) { if let id = m.selection { proxy.scrollTo(id, anchor: .top) } }
+        }
+    }
+    var body: some View {
+        let list = m.visible
+        VStack(spacing: 0) {
+            bar
+            filters
+            if list.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: m.clips.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+                        .font(.system(size: 34)).foregroundStyle(.primary.opacity(0.72))
+                    Text(m.clips.isEmpty ? "暂无记录" : "无匹配结果").font(.title3.weight(.medium))
+                }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(.bottom, 56)
+            } else {
+                HStack(spacing: 10) {
+                    GeometryReader { g in
+                        HStack(spacing: 10) {
+                            records(list).frame(width: g.size.width * 0.52)
+                            if let clip = m.current { Preview(clip: clip).id(clip.id) }
+                        }
+                    }
+                }.padding(.leading,8).padding(.trailing,17).padding(.bottom,10)
+            }
+            if let clip = m.current, !list.isEmpty {
+                Divider()
+                HStack(spacing: 16) {
+                    Button(clip.pinned ? "取消置顶" : "置顶",systemImage:clip.pinned ? "pin.slash" : "pin") { m.pin(clip) }
+                        .labelStyle(.iconOnly).help(clip.pinned ? "取消置顶 ⌘P" : "置顶 ⌘P")
+                    Button("删除",systemImage:"trash") { m.delete(clip) }.labelStyle(.iconOnly).help("删除 ⌘⌫")
+                    Spacer()
+                    if m.canPaste { Button("复制") { m.deliver?(clip,true) }.help("仅复制 ⌘C") }
+                    Button(m.canPaste ? "粘贴  ↩" : "复制  ↩") { m.deliver?(clip,false) }
+                        .buttonStyle(.glassProminent).controlSize(.large)
+                        .help(m.canPaste ? "粘贴到原应用" : "复制后可按 ⌘V 粘贴")
+                }.buttonStyle(.borderless).padding(.horizontal,21).frame(height:57)
+            }
+        }
+        .onAppear { typing = true }
+        .onChange(of: m.focus) { typing = true }
+    }
+}
+
+private struct Preferences: View {
+    @ObservedObject var m: Shelf
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @LocalState private var confirmDisable = false
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("返回",systemImage:"chevron.left") { m.showHistory() }
+                    .labelStyle(.iconOnly).buttonStyle(.glass).help("返回 Esc")
+                Text("设置").font(.title2.weight(.semibold))
+                Spacer()
+                Button("立即锁定",systemImage:"lock") { m.lock() }
+                    .labelStyle(.iconOnly).buttonStyle(.glass).help("立即锁定")
+            }.padding(.horizontal,20).padding(.bottom,12)
+            Form {
+                Section {
+                    LabeledContent("背景不透明度") {
+                        if reduceTransparency {
+                            Text("系统已开启「降低透明度」")
+                        } else {
+                            Slider(value: $m.backgroundOpacity, in: PanelLayout.opacityRange, step: 0.05) {
+                                Text("背景不透明度")
+                            }.labelsHidden().frame(maxWidth: 240)
+                            Text(m.backgroundOpacity, format: .percent.precision(.fractionLength(0)))
+                                .monospacedDigit().frame(width: 49, alignment: .trailing)
+                            Button("还原不透明度", systemImage: "arrow.counterclockwise") {
+                                m.backgroundOpacity = PanelLayout.defaultOpacity
+                            }.labelStyle(.iconOnly).help("还原为 90%")
+                        }
+                    }
+                    LabeledContent("全局快捷键") {
+                        Button(m.recording ? "按下组合键…" : m.shortcut.label) { m.recording.toggle() }
+                            .help("按住至少两个修饰键，再按字母、数字、空格或 F 键。Esc 取消")
+                        Button("还原快捷键", systemImage: "arrow.counterclockwise") { m.setShortcut(.standard) }
+                            .labelStyle(.iconOnly).help("还原为 " + Shortcut.standard.label)
+                    }
+                    LabeledContent("自动粘贴") {
+                        if m.autoPaste && !m.trust {
+                            Button("授权辅助功能…") {
+                                NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                            }.help("授权后可自动粘贴到原应用，未授权时仅复制")
+                        }
+                        Toggle("自动粘贴", isOn: $m.autoPaste).labelsHidden()
+                    }
+                }
+                Section {
+                    LabeledContent("Touch ID 解锁") {
+                        if m.busy {
+                            ProgressView().controlSize(.small)
+                        } else if m.touchEnabled {
+                            if m.touchAvailable {
+                                Button("重新绑定…") { m.unlock(.enableTouch) }
+                            }
+                            Button("停用…") { confirmDisable = true }
+                        } else if m.touchAvailable {
+                            Button("启用", systemImage: "touchid") { m.unlock(.enableTouch) }
+                                .help("锁定或重启后用指纹解锁，保留原钥匙串项目用于恢复")
+                        } else {
+                            Text("当前不可用").foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("暂停记录", isOn: $m.paused)
+                    if m.permission == .ask || m.permission == .alwaysDeny {
+                        LabeledContent("剪贴板权限") {
+                            Button("设置为始终允许…") {
+                                NSWorkspace.shared.open(URL(fileURLWithPath:"/System/Applications/System Settings.app"))
+                            }.help("在系统设置中搜索「剪贴板」，为 ClipShelf 选择「始终允许」")
+                        }
+                    }
+                    LabeledContent("历史记录") {
+                        Text("\(m.clips.count) 条").monospacedDigit()
+                            .help("本机加密 · 最多 300 条或 256 MiB，单条上限 32 MiB")
+                        Button("清除未置顶…", role: .destructive) { m.confirmClear = true }.disabled(!m.clips.contains { !$0.pinned })
+                    }
+                }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        }
+        .alert("清除全部未置顶记录？", isPresented: $m.confirmClear) {
+            Button("取消",role:.cancel) {}
+            Button("清除",role:.destructive) { m.clear() }
+        } message: { Text("将永久删除这些历史记录。置顶内容和原始文件会保留。") }
+        .alert("停用 Touch ID？", isPresented: $confirmDisable) {
+            Button("取消", role: .cancel) {}
+            Button("停用") { m.unlock(.disableTouch) }
+        } message: {
+            Text("将先验证原钥匙串密钥，再移除本机指纹解锁文件。历史记录和原密钥会保留。")
+        }
+    }
+}

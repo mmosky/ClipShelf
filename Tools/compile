@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .build/cache
+exec xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos26.0" -module-cache-path "$PWD/.build/cache" "$@"

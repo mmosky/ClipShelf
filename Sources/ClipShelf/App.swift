@@ -1,0 +1,250 @@
+import AppKit
+import SwiftUI
+import Carbon
+
+final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+@main
+@MainActor
+final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    let m = Shelf()
+    private let panel = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 810, height: 554),
+                                styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+    private let hot = HotKey()
+    private var item: NSStatusItem!
+    private var timer: Timer?
+    private var monitor: Any?
+    private var target: NSRunningApplication?
+    private var closing = false
+    private var positioning = false
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = ClipApp()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let id = Bundle.main.bundleIdentifier, let other = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
+            other.activate()
+            NSApp.terminate(nil)
+            return
+        }
+        configurePanel()
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        editMenu()
+        m.changed = { [weak self] in self?.status() }
+        m.needsUnlock = { [weak self] in self?.show() }
+        m.deliver = { [weak self] in self?.use($0, copyOnly: $1) }
+        m.assign = { [weak self] in self?.hot.set($0) ?? false }
+        hot.action = { [weak self] in self?.toggle() }
+        m.shortcutOK = hot.set(m.shortcut)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            self?.handle(e) == true ? nil : e
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(protect), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(protect), name: NSWorkspace.willSleepNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(protect),
+            name: .init("com.apple.screenIsLocked"), object: nil)
+        m.start()
+        status()
+        if m.fresh || !m.busy || !m.shortcutOK { show() }
+        let timer = Timer(timeInterval: 0.42, target: self, selector: #selector(poll), userInfo: nil, repeats: true)
+        timer.tolerance = 0.075
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        show(); return true
+    }
+    private func configurePanel() {
+        panel.level = .floating
+        panel.title = "ClipShelf"
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.isMovable = true
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.delegate = self
+        let host = NSHostingView(rootView: ShelfView(m: m))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: panel.frame.size)
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
+    }
+    private func editMenu() {
+        let bar = NSMenu()
+        let app = NSMenuItem()
+        bar.addItem(app)
+        let menu = NSMenu()
+        menu.addItem(withTitle: "退出 ClipShelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.submenu = menu
+        let edit = NSMenuItem()
+        bar.addItem(edit)
+        let actions = NSMenu(title: "编辑")
+        for (title,action,key) in [("撤销","undo:","z"),("剪切","cut:","x"),("拷贝","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+            actions.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        edit.submenu = actions
+        NSApp.mainMenu = bar
+    }
+    private func status() {
+        let symbol = !m.unlocked ? "lock.doc" : m.paused ? "pause.circle" : "list.clipboard"
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "ClipShelf")
+        item.button?.toolTip = "ClipShelf   " + (m.shortcutOK ? m.shortcut.label : "快捷键冲突")
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ label: String,_ selector: Selector) {
+            menu.addItem(withTitle: label, action: selector, keyEquivalent: "").target = self
+        }
+        let suffix = m.shortcutOK ? m.shortcut.label : "快捷键冲突"
+        add((m.unlocked ? "剪贴板历史    " : "解锁 ClipShelf    ") + suffix, #selector(openPanel))
+        if m.unlocked {
+            add(m.paused ? "继续记录" : "暂停记录",#selector(pause))
+            add("立即锁定",#selector(protect))
+            menu.addItem(.separator())
+            add("设置…", #selector(settings))
+        }
+        menu.addItem(.separator())
+        add("退出 ClipShelf", #selector(quit))
+    }
+    @objc private func poll() { m.tick() }
+    @objc private func pause() { m.paused.toggle() }
+    @objc private func openPanel() { show() }
+    @objc private func settings() { show(); if m.unlocked { m.page = .settings } }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func protect() { m.lock(); hide(restore:false) }
+    private func toggle() {
+        if panel.isVisible && panel.isKeyWindow { hide(restore:true) } else { show() }
+    }
+    private func positionKey(_ screen: NSScreen) -> String {
+        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        return "panelPosition." + (id?.stringValue ?? "main")
+    }
+    func windowDidMove(_ notification: Notification) {
+        guard panel.isVisible, !positioning, !closing, let screen = panel.screen else { return }
+        let location = PanelLayout.position(of: panel.frame, in: screen.visibleFrame)
+        UserDefaults.standard.set(location, forKey: positionKey(screen))
+    }
+    private func show() {
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            target = app
+        }
+        if m.unlocked { m.showHistory(); m.tick(); m.firstMatch() } else { m.focus += 1 }
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let saved = UserDefaults.standard.array(forKey: positionKey(screen)) as? [Double]
+            positioning = true
+            panel.setFrame(PanelLayout.frame(in: screen.visibleFrame, position: saved), display: true)
+            positioning = false
+        }
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+    }
+    private func hide(restore: Bool) {
+        guard !closing else { return }
+        closing = true
+        if m.busy && !m.unlocked { m.lock() }
+        m.recording = false
+        panel.orderOut(nil)
+        if m.page == .locked { m.focus += 1 }
+        m.query = ""
+        if restore, let target, !target.isTerminated {
+            NSApp.yieldActivation(to: target)
+            target.activate()
+        }
+        target = nil
+        closing = false
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        if !closing && panel.isVisible && !m.confirmClear && panel.attachedSheet == nil && m.page == .history {
+            hide(restore:false)
+        }
+    }
+    private func use(_ clip: Clip, copyOnly: Bool) {
+        guard m.unlocked, m.copy(clip.body) else { return }
+        let app = target, count = NSPasteboard.general.changeCount
+        let paste = !copyOnly && m.autoPaste && AXIsProcessTrusted()
+        hide(restore:true)
+        guard paste, let app, !app.isTerminated else { return }
+        sendPaste(to: app, count: count, attempts: 7)
+    }
+    private func sendPaste(to app: NSRunningApplication, count: Int, attempts: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.055) { [weak self] in
+            guard let self, self.m.unlocked, !self.panel.isVisible, !app.isTerminated,
+                  NSPasteboard.general.changeCount == count else { return }
+            let active = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if active == app.processIdentifier, app.isActive,
+               NSEvent.modifierFlags.intersection([.option,.shift,.control,.command]).isEmpty {
+                guard let source = CGEventSource(stateID: .privateState),
+                      let down = CGEvent(keyboardEventSource: source,virtualKey: CGKeyCode(kVK_ANSI_V),keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source,virtualKey: CGKeyCode(kVK_ANSI_V),keyDown: false) else { return }
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.postToPid(app.processIdentifier)
+                up.postToPid(app.processIdentifier)
+            } else if attempts > 0 && (active == app.processIdentifier || active == ProcessInfo.processInfo.processIdentifier) {
+                self.sendPaste(to: app, count: count, attempts: attempts - 1)
+            }
+        }
+    }
+    private func handle(_ event: NSEvent) -> Bool {
+        guard panel.isKeyWindow, panel.attachedSheet == nil, !m.confirmClear else { return false }
+        let code = Int(event.keyCode)
+        if (panel.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+        if m.recording {
+            if code == kVK_Escape { m.recording = false; m.message = "" }
+            else if let keys = Shortcut.record(event) { m.setShortcut(keys) }
+            else { m.message = "请按至少两个修饰键和一个字母、数字、空格或 F 键。" }
+            return true
+        }
+        if code == kVK_Escape {
+            if m.page == .settings { m.showHistory() }
+            else { hide(restore:true) }
+            return true
+        }
+        guard m.page == .history else { return false }
+        let flags = event.modifierFlags.intersection([.control,.option,.command,.shift])
+        if flags == .command {
+            if code == kVK_ANSI_Comma { m.page = .settings; return true }
+            if let number = Int(event.charactersIgnoringModifiers ?? ""), number >= 1, number <= min(m.visible.count,9) {
+                use(m.visible[number-1],copyOnly:false); return true
+            }
+            if let clip = m.current {
+                switch code {
+                case kVK_ANSI_P: m.pin(clip); return true
+                case kVK_Delete: m.delete(clip); return true
+                case kVK_ANSI_C:
+                    if let editor = panel.firstResponder as? NSTextView, editor.selectedRange().length > 0 { return false }
+                    use(clip,copyOnly:true); return true
+                default: break
+                }
+            }
+        }
+        if flags.isEmpty {
+            switch code {
+            case kVK_UpArrow: m.move(-1); return true
+            case kVK_DownArrow: m.move(1); return true
+            case kVK_Return,kVK_ANSI_KeypadEnter:
+                if let clip = m.current { use(clip,copyOnly:false) }
+                return true
+            default: break
+            }
+        }
+        return false
+    }
+}

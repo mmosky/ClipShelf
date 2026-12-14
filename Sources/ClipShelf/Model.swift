@@ -1,0 +1,314 @@
+import AppKit
+import SwiftUI
+import LocalAuthentication
+import CryptoKit
+
+enum Page { case locked, history, settings }
+enum UnlockRoute { case login, enableTouch, touch, recover, disableTouch }
+
+@MainActor
+final class Shelf: ObservableObject {
+    @Published var page: Page = .locked
+    @Published var fresh = false
+    @Published var busy = false
+    @Published private(set) var touchEnabled = false
+    @Published private(set) var touchAvailable = false
+    private var authentication: LAContext?
+    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
+    private let loginBuildKey = "lastAuthorizedLoginBuild"
+    @Published var clips: [Clip] = []
+    @Published var query = "" { didSet { if oldValue != query { firstMatch() } } }
+    @Published var filter: Kind? { didSet { firstMatch() } }
+    @Published var onlyPinned = false { didSet { firstMatch() } }
+    @Published var selection: UUID?
+    @Published var message = ""
+    @Published var backgroundOpacity = PanelLayout.opacity(
+        UserDefaults.standard.object(forKey: PanelLayout.opacityKey) as? Double
+    ) {
+        didSet { UserDefaults.standard.set(backgroundOpacity, forKey: PanelLayout.opacityKey) }
+    }
+    @Published var paused = UserDefaults.standard.bool(forKey: "paused") {
+        didSet {
+            UserDefaults.standard.set(paused, forKey: "paused")
+            seen = NSPasteboard.general.changeCount
+            changed?()
+        }
+    }
+    @Published var autoPaste = !UserDefaults.standard.bool(forKey: "copyOnly") {
+        didSet { UserDefaults.standard.set(!autoPaste, forKey: "copyOnly") }
+    }
+    @Published var trust = AXIsProcessTrusted()
+    @Published var permission = NSPasteboard.general.accessBehavior
+    @Published var shortcut = Shortcut.read()
+    @Published var shortcutOK = true
+    @Published var recording = false
+    @Published var focus = 0
+    @Published var confirmClear = false
+
+    var deliver: ((Clip,Bool) -> Void)?
+    var changed: (() -> Void)?
+    var needsUnlock: (() -> Void)?
+    var assign: ((Shortcut) -> Bool)?
+    private var vault: Vault?
+    private var epoch = UUID()
+    private var folder: URL?
+    private let ocr = DispatchQueue(label: "local.clipshelf.vision", qos: .utility)
+    private var jobs: [UUID:DispatchWorkItem] = [:]
+    private var seen = NSPasteboard.general.changeCount
+    var unlocked: Bool { vault != nil }
+    var visible: [Clip] {
+        let words = query.split(whereSeparator: { $0.isWhitespace })
+        return clips.filter { (filter == nil || filter == $0.body.kind) && (!onlyPinned || $0.pinned) && $0.matches(words) }
+    }
+    var current: Clip? { clips.first { $0.id == selection } }
+    var canPaste: Bool { autoPaste && trust }
+
+    func start() {
+        do {
+            let dir = try Vault.location()
+            folder = dir
+            fresh = !Vault.exists(dir)
+            refreshTouch()
+            // Do not surprise an upgrading user with a login-keychain password dialog.
+            if fresh || (!touchEnabled && UserDefaults.standard.string(forKey: loginBuildKey) == build) {
+                unlock(.login)
+            }
+        } catch { message = "无法访问应用支持目录，未记录任何内容。" }
+    }
+    func refreshTouch() {
+        guard let folder else { return }
+        touchAvailable = TouchUnlock.supported(LAContext())
+        touchEnabled = TouchEnvelope.exists(folder) || UserDefaults.standard.bool(forKey: TouchUnlock.preference)
+    }
+    func unlock(_ route: UnlockRoute) {
+        guard !busy else { return }
+        guard let folder else { start(); return }
+        guard route != .login || !touchEnabled else { return }
+        guard route != .disableTouch || vault != nil else { return }
+        guard route != .enableTouch || !touchEnabled || vault != nil else { return }
+        let creating = fresh, generation = epoch
+        let current = vault
+        let context = LAContext()
+        authentication = context
+        busy = true
+        message = ""
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                context.invalidate()
+                if self.authentication === context {
+                    self.authentication = nil
+                    self.busy = false
+                }
+            }
+            do {
+                // Recovery is always an explicit action. An unlocked login keychain
+                // alone must not silently bypass the biometric flow in the app.
+                if route == .recover {
+                    guard try await context.evaluatePolicy(.deviceOwnerAuthentication,
+                        localizedReason: "使用本机钥匙串恢复 ClipShelf 访问权限") else { throw TouchFailure.cancelled }
+                }
+                guard generation == self.epoch else { return }
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let store: Vault
+                    var enrollment: (TouchEnvelope, SymmetricKey)?
+                    switch route {
+                    case .touch:
+                        store = try TouchUnlock.unlock(at: folder, context: context)
+                    case .enableTouch:
+                        guard TouchUnlock.supported(context) else { throw TouchFailure.unavailable }
+                        store = try current ?? Vault.unlock(at: folder)
+                        enrollment = try TouchUnlock.prepare(store, context: context)
+                    case .disableTouch:
+                        store = try Vault.unlock(at: folder)
+                        guard store.key == current?.key else { throw TouchFailure.mismatch }
+                    case .recover:
+                        store = try Vault.unlock(at: folder)
+                    case .login:
+                        store = try creating ? Vault.create(at: folder) : Vault.unlock(at: folder)
+                    }
+                    let history = try current == nil ? store.load() : nil
+                    return (store, history, enrollment)
+                }.value
+                guard generation == self.epoch else { return }
+                let (store, history, enrollment) = result
+                if let (envelope, proven) = enrollment {
+                    try envelope.install(in: store, verifiedKey: proven)
+                    UserDefaults.standard.set(true, forKey: TouchUnlock.preference)
+                    self.touchEnabled = true
+                } else if route == .disableTouch {
+                    if TouchEnvelope.exists(folder) {
+                        try FileManager.default.removeItem(at: TouchEnvelope.path(folder))
+                    }
+                    UserDefaults.standard.removeObject(forKey: TouchUnlock.preference)
+                    self.touchEnabled = false
+                }
+                if route == .login || route == .disableTouch {
+                    UserDefaults.standard.set(self.build, forKey: self.loginBuildKey)
+                }
+                if let (clips, bad) = history {
+                    self.fresh = false
+                    self.vault = store
+                    self.clips = clips
+                    self.seen = NSPasteboard.general.changeCount
+                    self.showHistory()
+                    if bad > 0 { self.message = "有 \(bad) 条记录未通过验证，已跳过并保留原文件。" }
+                    self.changed?()
+                }
+            } catch {
+                guard generation == self.epoch else { return }
+                self.fresh = !Vault.exists(folder)
+                self.refreshTouch()
+                switch error {
+                case VaultFailure.keychain:
+                    self.message = "未获钥匙串授权或找不到原密钥。历史未更改。"
+                case TouchFailure.unavailable:
+                    self.message = "Touch ID 暂不可用，请检查指纹设置或键盘连接。"
+                case _ as LAError, TouchFailure.cancelled:
+                    self.message = "验证未完成。"
+                default:
+                    self.message = route == .touch || route == .enableTouch
+                        ? "Touch ID 验证未完成。可重试或使用原钥匙串。"
+                        : "无法验证加密库，未覆盖已有记录。"
+                }
+                if current == nil { self.needsUnlock?() }
+            }
+        }
+    }
+    func lock() {
+        epoch = UUID()
+        authentication?.invalidate()
+        authentication = nil
+        busy = false
+        jobs.values.forEach { $0.cancel() }
+        jobs.removeAll()
+        vault = nil
+        clips = []
+        selection = nil
+        query = ""
+        confirmClear = false
+        recording = false
+        message = ""
+        page = .locked
+        focus += 1
+        changed?()
+    }
+    func showHistory() {
+        recording = false
+        message = ""
+        page = unlocked ? .history : .locked
+        query = ""
+        onlyPinned = false
+        filter = nil
+        trust = AXIsProcessTrusted()
+        permission = NSPasteboard.general.accessBehavior
+        focus += 1
+    }
+    func firstMatch() { selection = visible.first?.id }
+    func move(_ delta: Int) {
+        let rows = visible
+        guard !rows.isEmpty else { return }
+        let i = rows.firstIndex { $0.id == selection } ?? 0
+        selection = rows[max(0,min(rows.count - 1,i + delta))].id
+    }
+    func setShortcut(_ keys: Shortcut) {
+        recording = false
+        if shortcutOK && shortcut == keys { message = ""; return }
+        if assign?(keys) == true {
+            message = ""
+            shortcutOK = true
+            shortcut = keys
+            if keys == .standard {
+                UserDefaults.standard.removeObject(forKey: "shortcut")
+            } else {
+                UserDefaults.standard.set([Int(keys.code), Int(keys.mods)], forKey: "shortcut")
+            }
+            changed?()
+        } else { message = "快捷键已被占用，请换一组。原快捷键保持不变。" }
+    }
+    func tick() {
+        guard let vault, !paused else { return }
+        let board = NSPasteboard.general
+        let access = board.accessBehavior
+        if permission != access { permission = access }
+        let count = board.changeCount
+        guard count != seen else { return }
+        seen = count
+        // Avoid prompting on every change when macOS is set to Ask or Deny.
+        guard access != .alwaysDeny && access != .ask else { return }
+        let app = NSWorkspace.shared.frontmostApplication
+        let skip = ["com.agilebits.onepassword7","com.1password.1password","com.apple.Passwords","com.bitwarden.desktop"]
+        if let bundle = app?.bundleIdentifier, skip.contains(bundle) { return }
+        guard let body = PasteboardIO.read(board), count == board.changeCount else { return }
+        do {
+            let (clip,drop) = try Vault.plan(body, source: app?.localizedName ?? "未知来源", in: clips)
+            try vault.write(clip)
+            clips.removeAll { $0.id == clip.id }
+            clips.insert(clip, at: 0)
+            clips.sort(by: Clip.ordered)
+            for old in drop { try remove(old, from: vault) }
+            if selection == nil { firstMatch() }
+            if case .image(let data,_) = body, clip.ocr.isEmpty { recognize(data, id: clip.id) }
+        } catch VaultFailure.size { message = "单条内容超过 32 MB，未保存。" }
+        catch VaultFailure.full { message = "置顶项目占满容量，请先取消部分置顶。" }
+        catch { message = "写入加密库失败，请检查磁盘空间和权限。" }
+    }
+    private func recognize(_ data: Data, id: UUID) {
+        guard jobs[id] == nil else { return }
+        let generation = epoch
+        let work = DispatchWorkItem { [weak self] in
+            let text = autoreleasepool { Imaging.recognize(data) }
+            DispatchQueue.main.async {
+                guard let self, self.epoch == generation, let vault = self.vault else { return }
+                self.jobs[id] = nil
+                guard !text.isEmpty, let idx = self.clips.firstIndex(where: { $0.id == id }) else { return }
+                var clip = self.clips[idx]
+                clip.ocr = text
+                do {
+                    try vault.write(clip)
+                    self.clips[idx] = clip
+                    if self.selection == nil { self.firstMatch() }
+                } catch { self.message = "未能保存图片识别结果。" }
+            }
+        }
+        jobs[id] = work
+        ocr.async(execute: work)
+    }
+    func copy(_ body: Payload) -> Bool {
+        if case .files(let paths) = body, !paths.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
+            message = "原文件已移动、删除或不可访问。"
+            return false
+        }
+        let board = NSPasteboard.general
+        let ok = PasteboardIO.write(body, to: board)
+        seen = board.changeCount
+        if !ok { message = "无法写入剪贴板，请重试。" }
+        return ok
+    }
+    func pin(_ clip: Clip) {
+        guard let vault, let i = clips.firstIndex(where: { $0.id == clip.id }) else { return }
+        var value = clips[i]
+        value.pinned.toggle()
+        do {
+            try vault.write(value)
+            clips[i] = value
+            clips.sort(by: Clip.ordered)
+            if !visible.contains(where: { $0.id == selection }) { firstMatch() }
+        } catch { message = "无法更新置顶状态。" }
+    }
+    private func remove(_ clip: Clip, from vault: Vault) throws {
+        try vault.delete(clip.id)
+        jobs.removeValue(forKey: clip.id)?.cancel()
+        clips.removeAll { $0.id == clip.id }
+        if selection == clip.id { firstMatch() }
+    }
+    func delete(_ clip: Clip) {
+        guard let vault else { return }
+        do { try remove(clip, from: vault) } catch { message = "删除失败，请检查文件权限。" }
+    }
+    func clear() {
+        guard let vault else { return }
+        do { for clip in clips where !clip.pinned { try remove(clip, from: vault) } }
+        catch { message = "部分记录未能删除。" }
+    }
+}

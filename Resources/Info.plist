@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>local.mosky.ClipShelf</string>
+  <key>CFBundleExecutable</key><string>ClipShelf</string>
+  <key>CFBundleName</key><string>ClipShelf</string>
+  <key>CFBundleDisplayName</key><string>ClipShelf</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleShortVersionString</key><string>1.3</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleIconFile</key><string>ClipShelf.icns</string>
+  <key>NSPasteboardUsageDescription</key><string>ClipShelf 需要读取你新复制的内容，才能在这台 Mac 上建立加密的剪贴板历史。</string>
+  <key>NSHumanReadableCopyright</key><string>ClipShelf · 2026</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+</dict>
+</plist>

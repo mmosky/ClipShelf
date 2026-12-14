@@ -1,0 +1,167 @@
+import Foundation
+import AppKit
+import CryptoKit
+
+@main
+enum Checks {
+    static func main() throws {
+        var checks = 0
+        func check(_ good: Bool, _ message: String) {
+            if !good { print("FAIL:",message); exit(1) }
+            checks += 1
+        }
+        func rejects(_ name: String, _ action: () throws -> Void) {
+            do { try action(); check(false,name) } catch { check(true,name) }
+        }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory:true)
+        defer { try? fm.removeItem(at: dir) }
+        var contents: [String: SymmetricKey] = [:]
+        let keys = KeyStore(insert:{ account, key in
+            guard contents[account] == nil else { throw VaultFailure.keychain }
+            contents[account] = key
+        },load:{ account in
+            guard let key = contents[account] else { throw VaultFailure.keychain }
+            return key
+        })
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let unavailable = KeyStore(insert:{_,_ in throw VaultFailure.keychain},load:{_ in throw VaultFailure.keychain})
+        rejects("no insecure fallback") { _ = try Vault.create(at: dir,keys:unavailable) }
+        check(!Vault.exists(dir), "keychain failure creates no vault")
+        let db = try Vault.create(at: dir,keys:keys)
+        check(db.key.bitCount == 256 && contents.count == 1,"random vault key")
+        rejects("no reinitialization") { _ = try Vault.create(at: dir, keys: keys) }
+        rejects("missing key") { _ = try Vault.unlock(at: dir,keys:unavailable) }
+        contents[db.account] = SymmetricKey(size:.bits256)
+        rejects("wrong key") { _ = try Vault.unlock(at: dir,keys:keys) }
+        contents[db.account] = db.key
+        let db2 = try Vault.unlock(at: dir,keys:keys)
+        let example = "TOP_SECRET_c81ef7_绝密文本"
+        let img = try Data(contentsOf: URL(fileURLWithPath: ".build/ClipShelf.iconset/icon_32x32.png"))
+        let values: [Payload] = [.text(example), .image(img,"public.png"), .files(["/example/PrivateFile.txt","/文档/收据.pdf"])]
+        let clips = values.map { Clip(source:"PrivateTestSource", body:$0, ocr:"OCR_RESULT_ONLY") }
+        for clip in clips {
+            try db.write(clip)
+            check(try db2.read(clip.id) == clip, "decrypt")
+        }
+        let storage = try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)
+        check(storage.count == 4, "only header and three blobs")
+        for file in storage {
+            let data = try Data(contentsOf:file)
+            for str in [example,"PrivateTestSource","PrivateFile","OCR_RESULT_ONLY"] {
+                check(data.range(of:Data(str.utf8)) == nil && data.range(of:Data(str.utf16.bigEndianBytes)) == nil, "no plaintext")
+            }
+            check(data.range(of:db.key.withUnsafeBytes { Data($0) }) == nil,"no raw key on disk")
+            check(data.range(of:img) == nil,"no image in clear")
+            check((try fm.attributesOfItem(atPath:file.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600,"mode")
+        }
+        let first = dir.appendingPathComponent(clips[0].id.uuidString+".clip")
+        let blob = try Data(contentsOf:first)
+        try db.write(clips[0])
+        check(try Data(contentsOf:first) != blob, "fresh nonces")
+        let swapped = dir.appendingPathComponent(clips[1].id.uuidString+".clip")
+        try blob.write(to:swapped)
+        rejects("name substitution") { _ = try db.read(clips[1].id) }
+        var broken = blob
+        broken[14] ^= 4
+        try broken.write(to:first)
+        rejects("tamper") { _ = try db.read(clips[0].id) }
+        let (good, bad) = try db.load()
+        check(bad == 2 && good.count == 1, "isolate damage")
+        // Substitute a disposable software P-256 key only for the hardware operation.
+        // Exercise the actual ECDH, HKDF, AES-GCM, serialization and v1 header checks.
+        let device = P256.KeyAgreement.PrivateKey()
+        let fakeHandle = Data("simulated-enclave-reference".utf8)
+        let envelope = try TouchEnvelope.wrap(db, deviceKey: fakeHandle, publicKey: device.publicKey)
+        func recover(_ e: TouchEnvelope, _ account: String) throws -> SymmetricKey {
+            try e.unwrap(account: account) { try device.sharedSecretFromKeyAgreement(with: $0) }
+        }
+        let before = try Data(contentsOf: dir.appendingPathComponent("vault.v1"))
+        rejects("cancel enrollment") { _ = try envelope.unwrap(account: db.account) { _ in throw TouchFailure.cancelled } }
+        rejects("reject unproven key") { try envelope.install(in: db, verifiedKey: SymmetricKey(size: .bits256)) }
+        check(!TouchEnvelope.exists(dir), "no partial enrollment")
+        try envelope.install(in: db, verifiedKey: recover(envelope, db.account))
+        let bytes = try Data(contentsOf: TouchEnvelope.path(dir))
+        check(bytes.range(of: db.key.withUnsafeBytes { Data($0) }) == nil, "wrapped key only")
+        check(bytes.range(of: device.rawRepresentation) == nil, "no private key")
+        let disk = try TouchEnvelope.read(dir)
+        let unlocked = try Vault.unlock(at: dir, loadKey: { try recover(disk, $0) })
+        check(try unlocked.read(clips[2].id) == clips[2], "existing encrypted history readable")
+        check(try Data(contentsOf: dir.appendingPathComponent("vault.v1")) == before, "existing v1 header untouched")
+        rejects("wrong vault binding") { _ = try recover(disk, "other-vault") }
+        rejects("wrong device") {
+            _ = try disk.unwrap(account: db.account) { try P256.KeyAgreement.PrivateKey().sharedSecretFromKeyAgreement(with: $0) }
+        }
+        var changed = disk.sealed
+        changed[15] ^= 1
+        rejects("wrapped key tampering") {
+            _ = try recover(TouchEnvelope(deviceKey: disk.deviceKey, peer: disk.peer, sealed: changed), db.account)
+        }
+        rejects("tampered handle") {
+            _ = try recover(TouchEnvelope(deviceKey: Data([1]), peer: disk.peer, sealed: disk.sealed), db.account)
+        }
+        rejects("cancel unlock does not fall back") {
+            _ = try Vault.unlock(at: dir, loadKey: { _ in throw TouchFailure.cancelled })
+        }
+        check(try Vault.unlock(at: dir, keys: keys).key == db.key, "original recovery key retained")
+        try db.delete(clips[2].id)
+        check(try db.load().0.isEmpty, "remove")
+        check(clips[0].matches(["secret","绝密","PrivateTest"]), "source and text search")
+        check(clips[1].matches(["ocr_result"]), "image search")
+        check(clips[2].matches(["收据","PrivateFile"]), "file search")
+        check(!clips[2].matches(["12345"]), "unmatched")
+        var pinned = clips[0]
+        pinned.pinned = true
+        let (dedup,_) = try Vault.plan(values[0],source:"Again",in:[pinned])
+        check(dedup.pinned && dedup.id == pinned.id, "dedup preserves pin")
+        var lots = (0..<300).map { Clip(date:Date(timeIntervalSince1970:Double($0)),source:"Fixture",body:.text(String($0))) }
+        lots[0].pinned = true
+        let (_,drop) = try Vault.plan(.text("unseen"),source:"Example",in:lots)
+        check(drop.map(\.id) == [lots[1].id], "retention")
+        for i in lots.indices { lots[i].pinned = true }
+        rejects("pinned full") { _ = try Vault.plan(.text("unseen"),source:"Test",in:lots) }
+        rejects("size") { _ = try Vault.plan(.image(Data(count: Vault.maxItem+1),"public.png"),source:"Test",in:[]) }
+        check(Imaging.thumbnail(img,maxSide:16)?.width == 16,"image thumbnail")
+        check(!PasteboardIO.allowed(["public.text","org.nspasteboard.ConcealedType"]), "concealed")
+        check(!PasteboardIO.allowed(["org.nspasteboard.TransientType"]), "transient")
+        check(Shortcut.standard.label == "⌃⇧V", "default keys")
+        check(PanelLayout.opacity(nil) == 0.90, "default opacity")
+        check(PanelLayout.opacity(.nan) == 0.90, "invalid setting uses the legible default")
+        check(PanelLayout.opacity(0.45) == 0.45, "custom opacity")
+        check(PanelLayout.opacity(-1) == 0.2 && PanelLayout.opacity(2) == 1, "opacity range")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let copied = calendar.date(from: DateComponents(year: 2026, month: 11, day: 9, hour: 8, minute: 3, second: 57))!
+        func label(after seconds: TimeInterval) -> String {
+            PanelLayout.timeLabel(copied, now: copied.addingTimeInterval(seconds), calendar: calendar)
+        }
+        check(label(after: 1) == "08:03", "fixed time, no seconds")
+        check(label(after: 4) == label(after: 5400), "time label never counts up")
+        check(label(after: 86400) == "11月9日", "older record shows calendar date")
+        check(label(after: 86400 * 60) == "2026年11月9日", "older year is explicit")
+        let screen = CGRect(x: -1600, y: 30, width: 1600, height: 900)
+        let center = PanelLayout.frame(in: screen, position: nil)
+        check(center.midX == screen.midX && center.midY == screen.midY, "center first opening")
+        let moved = center.offsetBy(dx: 167, dy: -96)
+        let stored = PanelLayout.position(of: moved, in: screen)
+        check(PanelLayout.frame(in: screen, position: stored) == moved, "restore dragged position")
+        let smaller = CGRect(x: 0, y: 0, width: 800, height: 540)
+        check(smaller.contains(PanelLayout.frame(in: smaller, position: stored)), "smaller display")
+        check(screen.contains(PanelLayout.frame(in: screen, position: [-0.3, 1.6])), "clamp to visible frame")
+        // Private, in-memory items. No interaction with the general clipboard.
+        let a = NSPasteboardItem(), b = NSPasteboardItem()
+        a.setString(example, forType:.string)
+        check(PasteboardIO.decode([a]) == .text(example),"read text")
+        b.setData(img, forType:.png)
+        check(PasteboardIO.decode([b]) == values[1],"read image")
+        a.setString("file:///tmp/a%20b.txt", forType:.fileURL)
+        b.setString("file:///tmp/abc.png", forType:.fileURL)
+        check(PasteboardIO.decode([a,b]) == .files(["/tmp/a b.txt","/tmp/abc.png"]),"multi file before preview")
+        b.setData(Data(),forType:.init("org.nspasteboard.ConcealedType"))
+        check(PasteboardIO.decode([a,b]) == nil,"marked multi-item")
+        print("PASS — \(checks) checks. No user clipboard, login keychain or persistent vault accessed.")
+    }
+}
+private extension String.UTF16View {
+    var bigEndianBytes: [UInt8] { flatMap { [UInt8($0 >> 8),UInt8($0 & 255)] } }
+}

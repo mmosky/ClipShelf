@@ -1,0 +1,32 @@
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Local builds, release packages and signing material
+dist/
+ClipShelf-Releases/
+*.app/
+*.xcarchive/
+*.dSYM/
+*.zip
+*.dmg
+*.pkg
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.keychain*
+.env
+.env.*
+
+# Never version clipboard history, even if copied here for debugging.
+Vault/
+vault.v1
+touch-id.v1
+*.clip
