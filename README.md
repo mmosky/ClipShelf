@@ -98,7 +98,9 @@ cd ClipShelf
 open ../ClipShelf-Releases/ClipShelf.app
 ```
 
-如需本地归档，可在构建后另行运行 `./package.sh` 生成 ZIP 和 SHA-256 校验文件。测试使用虚构剪贴板条目、内存密钥和临时目录，不读取日常剪贴板或登录钥匙串。测试生成的缓存位于 Git 忽略的 `.build/`。构建和打包结果放在仓库的同级目录。
+如需本地归档，请先运行 `./build.sh`，再运行 `./package.sh` 生成 ZIP 和 SHA-256 校验文件。打包脚本直接使用 `../ClipShelf-Releases/ClipShelf.app`，不会重新编译或自动选择版本子目录中的应用。
+
+测试使用虚构剪贴板条目、内存密钥和临时目录，不读取日常剪贴板或登录钥匙串。测试生成的缓存位于 Git 忽略的 `.build/`。构建和打包结果放在仓库的同级目录。
 
 ```text
 ClipShelf/                         源码仓库
@@ -108,13 +110,15 @@ ClipShelf/                         源码仓库
   Tools/                           编译和图标生成工具
 ClipShelf-Releases/                发布目录
   ClipShelf.app                    可运行应用
-  ClipShelf-1.6.1-macOS-arm64.zip    仅包含应用，架构随构建机变化
-  ClipShelf-1.6.1-macOS-arm64.zip.sha256
+  ClipShelf-<版本>-macOS-<架构>.zip  仅包含应用，架构随构建机变化
+  ClipShelf-<版本>-macOS-<架构>.zip.sha256
 ```
 
 `build.sh` 默认按本机架构编译并使用本地 ad hoc 签名，未做 Apple 公证。二进制或签名变化后，系统可能重新询问钥匙串或辅助功能权限。有代码签名身份时可用环境变量 `SIGN_IDENTITY` 指定。面向其他用户公开分发前需另行安排 Developer ID 签名和公证。
 
 自动化检查以一次性软件密钥模拟硬件运算。实际发布前，请在已录入指纹的 Mac 上单独测试首次授权、指纹验证、取消、锁屏和唤醒后继续记录、主动暂停、重启解锁和钥匙串恢复。不要为了测试删除真实的钥匙串项目。
+
+源码入口、隔离构建命令和实机回归清单见[维护指南](AGENTS.md)。
 
 ## 许可证
 

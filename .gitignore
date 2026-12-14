@@ -13,6 +13,7 @@ ClipShelf-Releases/
 *.xcarchive/
 *.dSYM/
 *.zip
+*.zip.sha256
 *.dmg
 *.pkg
 *.p12
