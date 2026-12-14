@@ -201,6 +201,28 @@ enum Checks {
         let smaller = CGRect(x: 0, y: 0, width: 800, height: 540)
         check(smaller.contains(PanelLayout.frame(in: smaller, position: stored)), "smaller display")
         check(screen.contains(PanelLayout.frame(in: screen, position: [-0.3, 1.6])), "clamp to visible frame")
+        // Focus dismissal does not depend on which page the panel presents.
+        var presentation = PanelPresentation()
+        presentation.begin()
+        let opening = presentation.id!
+        func dismiss(active: Bool = true, key: Bool = false, dialog: Bool = false,
+                     authenticating: Bool = false) -> Bool {
+            presentation.shouldDismiss(opening, active: active, key: key, dialog: dialog,
+                                       authenticating: authenticating)
+        }
+        check(dismiss(), "key loss within the app dismisses the panel")
+        check(dismiss(active: false, key: true), "deactivation while key bookkeeping lags")
+        check(dismiss(active: false), "app switch while panel is already hidden by AppKit")
+        check(!dismiss(key: true), "regaining focus before the check preserves the panel")
+        check(!dismiss(dialog: true), "an attached confirmation takes temporary focus")
+        check(!dismiss(active: false, authenticating: true), "do not cancel system authentication")
+        check(dismiss(active: false), "recheck after the system prompt closes")
+        presentation.end()
+        check(!dismiss(), "an explicit close consumes any pending blur")
+        presentation.begin()
+        check(!dismiss(active: false), "late callback cannot close a newer presentation")
+        check(presentation.shouldDismiss(presentation.id!, active: true, key: false,
+                                         dialog: false, authenticating: false), "new opening handles its own blur")
         // Private, in-memory items. No interaction with the general clipboard.
         let a = NSPasteboardItem(), b = NSPasteboardItem()
         a.setString(example, forType:.string)

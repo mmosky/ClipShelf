@@ -85,7 +85,7 @@ final class Shelf: ObservableObject {
 
     var deliver: ((Clip,Bool) -> Void)?
     var changed: (() -> Void)?
-    var needsUnlock: (() -> Void)?
+    var authenticationFinished: (() -> Void)?
     var assign: ((Shortcut) -> Bool)?
     private var vault: Vault?
     private var epoch = UUID()
@@ -140,6 +140,7 @@ final class Shelf: ObservableObject {
                 if self.authentication === context {
                     self.authentication = nil
                     self.busy = false
+                    self.authenticationFinished?()
                 }
             }
             do {
@@ -211,7 +212,6 @@ final class Shelf: ObservableObject {
                         ? "Touch ID 验证未完成。可重试或使用原钥匙串。"
                         : "无法验证加密库，未覆盖已有记录。"
                 }
-                if current == nil { self.needsUnlock?() }
             }
         }
     }

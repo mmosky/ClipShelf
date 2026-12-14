@@ -1,5 +1,16 @@
 import AppKit
 
+// A deferred focus notification must never dismiss a newly reopened panel.
+struct PanelPresentation {
+    private(set) var id: UUID?
+    mutating func begin() { id = UUID() }
+    mutating func end() { id = nil }
+
+    func shouldDismiss(_ request: UUID, active: Bool, key: Bool, dialog: Bool, authenticating: Bool) -> Bool {
+        id == request && !dialog && !authenticating && (!active || !key)
+    }
+}
+
 enum PanelAppearance: String, CaseIterable {
     case system, light, dark
     static let key = "panelAppearance"

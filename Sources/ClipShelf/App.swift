@@ -22,6 +22,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     private var notice: NSPanel?
     private var closing = false
     private var positioning = false
+    private var presentation = PanelPresentation()
 
     static func main() {
         let app = NSApplication.shared
@@ -45,7 +46,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         item.menu = menu
         editMenu()
         m.changed = { [weak self] in self?.status() }
-        m.needsUnlock = { [weak self] in self?.show() }
+        m.authenticationFinished = { [weak self] in self?.checkPanelFocus() }
         m.deliver = { [weak self] in self?.use($0, copyOnly: $1) }
         m.assign = { [weak self] in self?.hot.set($0) ?? false }
         hot.action = { [weak self] in self?.toggle() }
@@ -57,6 +58,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         // Keep the unlocked session alive across system transitions. Only conceal the UI.
         center.addObserver(self, selector: #selector(concealPanel), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(concealPanel), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(concealPanel),
             name: .init("com.apple.screenIsLocked"), object: nil)
         m.start()
@@ -71,10 +73,10 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         show(); return true
     }
     private func configurePanel() {
-        panel.level = .floating
+        panel.isFloatingPanel = false
+        panel.level = .normal
         panel.title = "ClipShelf"
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
+        panel.hidesOnDeactivate = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -82,7 +84,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         panel.isRestorable = false
         panel.isMovable = true
         panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.delegate = self
         let host = NSHostingView(rootView: ShelfView(m: m))
         host.sizingOptions = []
@@ -138,7 +140,11 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func concealPanel() {
         cancelDelivery()
-        if panel.isVisible { hide(restore: false) }
+        if presentation.id != nil { hide(restore: false) }
+    }
+    @objc private func spaceChanged() {
+        // Moving between Spaces can leave the same app active.
+        if !panel.isOnActiveSpace { checkPanelFocus() }
     }
     private func toggle() {
         if panel.isVisible && panel.isKeyWindow { hide(restore:true) } else { show() }
@@ -159,7 +165,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     }
     private func show(menuTarget: NSRunningApplication? = nil) {
         cancelDelivery()
-        // A still-visible settings or unlock panel can be recalled from a different app.
+        presentation.begin()
         if let source = externalApp ?? menuTarget { target = source }
         else if !panel.isVisible { target = nil }
         if m.unlocked { m.showHistory(); m.tick(); m.firstMatch() } else { m.focus += 1 }
@@ -175,6 +181,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     private func hide(restore: Bool) {
         guard !closing else { return }
         closing = true
+        presentation.end()
         if m.busy && !m.unlocked { m.cancelPendingUnlock() }
         m.recording = false
         panel.orderOut(nil)
@@ -191,8 +198,28 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         closing = false
     }
     func windowDidResignKey(_ notification: Notification) {
-        if !closing && panel.isVisible && !m.confirmClear && panel.attachedSheet == nil && m.page == .history {
-            hide(restore:false)
+        checkPanelFocus()
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        checkPanelFocus()
+    }
+    func windowDidEndSheet(_ notification: Notification) {
+        checkPanelFocus()
+    }
+    private func checkPanelFocus() {
+        guard let id = presentation.id else { return }
+        // Let AppKit finish handing key status to a sheet or back to the panel.
+        // hidesOnDeactivate can already have made isVisible false. Explicitly
+        // order out this presentation so reactivation won't bring it back.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let dialog = self.panel.attachedSheet != nil || NSApp.modalWindow != nil
+                || NSApp.keyWindow?.parent === self.panel
+            let active = NSApp.isActive && self.panel.isOnActiveSpace
+            if self.presentation.shouldDismiss(id, active: active, key: self.panel.isKeyWindow,
+                                               dialog: dialog, authenticating: self.m.busy) {
+                self.hide(restore: false)
+            }
         }
     }
     private func use(_ clip: Clip, copyOnly: Bool) {
