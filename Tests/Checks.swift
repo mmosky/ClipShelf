@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import Carbon
 
 @main
 enum Checks {
@@ -211,6 +212,10 @@ enum Checks {
         check(PasteboardIO.decode([a,b]) == .files(["/tmp/a b.txt","/tmp/abc.png"]),"multi file before preview")
         b.setData(Data(),forType:.init("org.nspasteboard.ConcealedType"))
         check(PasteboardIO.decode([a,b]) == nil,"marked multi-item")
+        check(ShelfAction(autoPaste: true).rawValue == "粘贴", "enabled primary action")
+        check(ShelfAction(autoPaste: false).rawValue == "复制", "disabled primary action")
+        check(ShelfAction(autoPaste: true, copyOnly: true) == .copy, "explicit copy bypasses paste")
+        await checkPasteDelivery(check)
         // Drive end-to-end pause, unlock and capture with a private test source.
         let sessionDir = dir.appendingPathComponent("session", isDirectory: true)
         var sequence = 0, reads = 0
@@ -228,6 +233,7 @@ enum Checks {
         sequence = 1
         session.tick()
         check(session.current?.body == .text("entry-1"), "first capture")
+        check(session.copy(.text("failed")) == nil, "failed clipboard write cannot schedule paste")
         session.query = "entry"
         session.pauseAndLock()
         check(!session.unlocked && session.page == .locked && session.visible.isEmpty && session.query.isEmpty,
@@ -254,6 +260,21 @@ enum Checks {
         try await waitForUnlock(restarted)
         check(restarted.clips.count == 2 && !restarted.clips.contains { $0.body == .text("entry-2") },
               "pause gap survives encrypted reload")
+        var output = board
+        var written: [Payload] = []
+        output.write = { written.append($0); sequence += 1; return true }
+        let delivery = Shelf(clipboard: output, keys: keys)
+        delivery.start(at: sessionDir)
+        check(delivery.copy(.text("locked")) == nil && written.isEmpty, "locked shelf cannot copy or paste")
+        delivery.unlock(.login)
+        try await waitForUnlock(delivery)
+        for payload in [values[0], values[1], .files([first.path])] {
+            let revision = delivery.copy(payload)
+            check(revision == sequence && revision == delivery.clipboardRevision && written.last == payload,
+                  "successful clipboard write carries exact generation and type")
+        }
+        delivery.tick()
+        check(reads == 2, "never re-record the payload being pasted")
         let blocked = Shelf(clipboard: board, keys: unavailable)
         blocked.start(at: sessionDir)
         blocked.unlock(.login)
@@ -280,6 +301,60 @@ enum Checks {
         full.tick()
         check(full.clips.contains { $0.body == .text("entry-\(sequence)") }, "record again after freeing space")
         print("PASS — \(checks) checks. No user clipboard, login keychain or persistent vault accessed.")
+    }
+
+    @MainActor static func checkPasteDelivery(_ check: (Bool, String) -> Void) async {
+        func focus(_ front: Int?, active: Bool = true) -> PasteDelivery.Focus {
+            .resolve(front: front, sender: 1, destination: 2, active: active)
+        }
+        check(focus(nil) == .returning, "nil foreground during activation is transient")
+        check(focus(1) == .returning && focus(2, active: false) == .returning, "wait for focus handoff")
+        check(focus(2) == .destination && focus(3) == .elsewhere, "only the original destination is eligible")
+        typealias State = PasteDelivery.Snapshot
+        let ready = State(focus: .destination, modifiersHeld: false, changeCount: 12, valid: true)
+        let waiting = State(focus: .returning, modifiersHeld: false, changeCount: 12, valid: true)
+        let held = State(focus: .destination, modifiersHeld: true, changeCount: 12, valid: true)
+        let other = State(focus: .elsewhere, modifiersHeld: false, changeCount: 12, valid: true)
+        let changed = State(focus: .destination, modifiersHeld: false, changeCount: 13, valid: true)
+        let closed = State(focus: .destination, modifiersHeld: false, changeCount: 12, valid: false)
+        @MainActor func exercise(_ samples: [State], _ expected: PasteDelivery.Outcome,
+                                 _ name: String, authorized: Bool = true, emit: Bool = true,
+                                 cancel: Bool = false, after: Int? = nil) async {
+            var index = 0, attempts = 0
+            let result = await PasteDelivery.run(changeCount: 12, snapshot: {
+                defer { index += 1 }
+                return samples[min(index, samples.count - 1)]
+            }, authorized: { authorized }, post: {
+                attempts += 1
+                return emit
+            }, wait: {
+                if cancel { throw CancellationError() }
+            })
+            check(result == expected && attempts == (expected == .posted || !emit ? 1 : 0)
+                  && (after == nil || after == index), name)
+        }
+        await exercise([ready], .posted, "stable focus emits once", after: 3)
+        await exercise(Array(repeating: waiting, count: 16) + [ready], .posted,
+                       "slow activation outlasts old retry limit", after: 19)
+        await exercise([ready, waiting, held, ready], .posted, "release modifiers then settle", after: 6)
+        await exercise([waiting], .manual, "focus timeout")
+        await exercise([held], .manual, "stuck shortcut cannot modify paste")
+        await exercise([other, ready], .manual, "switch to a third app aborts", after: 1)
+        await exercise([ready, ready, other], .manual, "focus changed during permission check")
+        await exercise([ready, changed], .cancelled, "clipboard owner changed")
+        await exercise([ready, ready, changed], .cancelled, "last-moment clipboard change")
+        await exercise([ready, closed], .cancelled, "panel reopened or vault locked")
+        await exercise([ready], .cancelled, "cancel on sleep or new request", cancel: true)
+        await exercise([ready], .needsPermission, "authorization revoked", authorized: false)
+        await exercise([ready], .manual, "event construction failure never retries", emit: false)
+
+        // Intercept real Quartz events in memory. Tests never post to the desktop.
+        var events: [CGEvent] = []
+        let success = PasteDelivery.postCommandV { events.append($0) }
+        check(success && events.map(\.type) == [.keyDown, .keyUp], "one complete keyboard stroke")
+        check(events.allSatisfy {
+            $0.flags == .maskCommand && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_ANSI_V)
+        }, "exact Command-V keycode and flags")
     }
 }
 private extension String.UTF16View {

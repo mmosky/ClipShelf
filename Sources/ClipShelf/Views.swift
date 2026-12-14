@@ -103,7 +103,7 @@ struct ShelfView: View {
                 .allowsHitTesting(false)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            m.trust = AXIsProcessTrusted()
+            if m.autoPaste { m.refreshPasteAccess() }
             m.permission = NSPasteboard.general.accessBehavior
             if !m.busy { m.refreshTouch() }
         }
@@ -295,6 +295,20 @@ private struct RowInteraction: NSViewRepresentable {
     }
 }
 
+private struct PasteAccessButton: View {
+    @ObservedObject var m: Shelf
+    var body: some View {
+        Button("授权辅助功能…") {
+            m.requestPasteAccess()
+            if m.needsPasteAccess,
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        .help("请允许当前版本的 ClipShelf 发送 ⌘V。未授权时仅复制。")
+    }
+}
+
 private struct History: View {
     @ObservedObject var m: Shelf
     @FocusState private var typing: Bool
@@ -348,7 +362,7 @@ private struct History: View {
                             .accessibilityElement(children: .combine)
                             .accessibilityAddTraits(m.selection == clip.id ? [.isButton, .isSelected] : .isButton)
                             .accessibilityAction { m.selection = clip.id }
-                            .accessibilityAction(named: "使用") { m.deliver?(clip, false) }
+                            .accessibilityAction(named: Text(m.primaryAction.rawValue)) { m.deliver?(clip, false) }
                             .contextMenu {
                                 Button("复制") { m.deliver?(clip,true) }
                                 Button(clip.pinned ? "取消置顶" : "置顶") { m.pin(clip) }
@@ -389,10 +403,11 @@ private struct History: View {
                         .labelStyle(.iconOnly).help(clip.pinned ? "取消置顶 ⌘P" : "置顶 ⌘P")
                     Button("删除",systemImage:"trash") { m.delete(clip) }.labelStyle(.iconOnly).help("删除 ⌘⌫")
                     Spacer()
-                    if m.canPaste { Button("复制") { m.deliver?(clip,true) }.help("仅复制 ⌘C") }
-                    Button(m.canPaste ? "粘贴  ↩" : "复制  ↩") { m.deliver?(clip,false) }
+                    if m.needsPasteAccess { PasteAccessButton(m: m) }
+                    Button(m.primaryAction.rawValue + "  ↩") { m.deliver?(clip, false) }
                         .buttonStyle(.glassProminent).controlSize(.large)
-                        .help(m.canPaste ? "粘贴到原应用" : "复制后可按 ⌘V 粘贴")
+                        .help(m.needsPasteAccess ? "未授权时仅复制，请按 ⌘V 粘贴" :
+                              m.autoPaste ? "粘贴到原应用 · 仅复制请按 ⌘C" : "复制后可按 ⌘V 粘贴")
                 }.buttonStyle(.borderless).padding(.horizontal,21).frame(height:57)
             }
         }
@@ -456,12 +471,11 @@ private struct Preferences: View {
                             .labelStyle(.iconOnly).help("还原为 " + Shortcut.standard.label)
                     }
                     LabeledContent("自动粘贴") {
-                        if m.autoPaste && !m.trust {
-                            Button("授权辅助功能…") {
-                                NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-                            }.help("授权后可自动粘贴到原应用，未授权时仅复制")
-                        }
+                        if m.needsPasteAccess { PasteAccessButton(m: m) }
                         Toggle("自动粘贴", isOn: $m.autoPaste).labelsHidden()
+                            .onChange(of: m.autoPaste) { _, enabled in
+                                if enabled { m.requestPasteAccess() }
+                            }
                     }
                 }
                 Section {

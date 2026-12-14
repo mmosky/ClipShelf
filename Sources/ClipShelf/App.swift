@@ -18,6 +18,8 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     private var timer: Timer?
     private var monitor: Any?
     private var target: NSRunningApplication?
+    private var pendingPaste: Task<Void, Never>?
+    private var notice: NSPanel?
     private var closing = false
     private var positioning = false
 
@@ -117,6 +119,8 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         }
         let suffix = m.shortcutOK ? m.shortcut.label : "快捷键冲突"
         add((m.unlocked ? "剪贴板历史    " : "解锁并继续记录    ") + suffix, #selector(openPanel))
+        // Menu tracking can change which app AppKit reports by the time the action fires.
+        menu.items.first?.representedObject = externalApp
         if m.unlocked {
             add("暂停并锁定", #selector(pause))
             menu.addItem(.separator())
@@ -126,11 +130,14 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         add("退出 ClipShelf", #selector(quit))
     }
     @objc private func poll() { m.tick() }
-    @objc private func pause() { m.pauseAndLock(); hide(restore: false) }
-    @objc private func openPanel() { show() }
+    @objc private func pause() { cancelDelivery(); m.pauseAndLock(); hide(restore: false) }
+    @objc private func openPanel(_ sender: NSMenuItem) {
+        show(menuTarget: sender.representedObject as? NSRunningApplication)
+    }
     @objc private func settings() { show(); if m.unlocked { m.page = .settings } }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func concealPanel() {
+        cancelDelivery()
         if panel.isVisible { hide(restore: false) }
     }
     private func toggle() {
@@ -145,10 +152,16 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         let location = PanelLayout.position(of: panel.frame, in: screen.visibleFrame)
         UserDefaults.standard.set(location, forKey: positionKey(screen))
     }
-    private func show() {
-        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            target = app
-        }
+    private var externalApp: NSRunningApplication? {
+        guard let app = NSWorkspace.shared.frontmostApplication, app != .current,
+              !app.isTerminated, app.activationPolicy != .prohibited else { return nil }
+        return app
+    }
+    private func show(menuTarget: NSRunningApplication? = nil) {
+        cancelDelivery()
+        // A still-visible settings or unlock panel can be recalled from a different app.
+        if let source = externalApp ?? menuTarget { target = source }
+        else if !panel.isVisible { target = nil }
         if m.unlocked { m.showHistory(); m.tick(); m.firstMatch() } else { m.focus += 1 }
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let saved = UserDefaults.standard.array(forKey: positionKey(screen)) as? [Double]
@@ -167,9 +180,12 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         panel.orderOut(nil)
         if m.page == .locked { m.focus += 1 }
         m.query = ""
-        if restore, let target, !target.isTerminated {
+        let front = NSWorkspace.shared.frontmostApplication
+        if restore, let target, !target.isTerminated, front == nil || front == .current {
             NSApp.yieldActivation(to: target)
-            target.activate()
+            if !target.activate(from: .current, options: []) {
+                target.activate(options: [])
+            }
         }
         target = nil
         closing = false
@@ -180,30 +196,67 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         }
     }
     private func use(_ clip: Clip, copyOnly: Bool) {
-        guard m.unlocked, m.copy(clip.body) else { return }
-        let app = target, count = NSPasteboard.general.changeCount
-        let paste = !copyOnly && m.autoPaste && AXIsProcessTrusted()
-        hide(restore:true)
-        guard paste, let app, !app.isTerminated else { return }
-        sendPaste(to: app, count: count, attempts: 7)
+        guard panel.isVisible, let count = m.copy(clip.body) else { return }
+        let app = target
+        let action = ShelfAction(autoPaste: m.autoPaste, copyOnly: copyOnly)
+        cancelDelivery()
+        hide(restore: true)
+        guard action == .paste else { return }
+        guard m.refreshPasteAccess() else { report(.needsPermission); return }
+        guard let app, !app.isTerminated else { report(.manual); return }
+        pendingPaste = Task { [weak self] in
+            guard let self else { return }
+            let result = await PasteDelivery.run(changeCount: count, snapshot: {
+                let front = NSWorkspace.shared.frontmostApplication
+                let focus: PasteDelivery.Focus = app.isTerminated ? .elsewhere :
+                    .resolve(front: front, sender: .current, destination: app, active: app.isActive)
+                let flags = CGEventSource.flagsState(.combinedSessionState)
+                return .init(focus: focus,
+                             modifiersHeld: !flags.intersection([.maskControl, .maskAlternate, .maskShift, .maskCommand]).isEmpty,
+                             changeCount: self.m.clipboardRevision,
+                             valid: self.m.unlocked && !self.panel.isVisible && self.m.autoPaste)
+            }, authorized: { self.m.refreshPasteAccess() },
+               post: { PasteDelivery.postCommandV() })
+            guard !Task.isCancelled else { return }
+            self.pendingPaste = nil
+            self.report(result)
+        }
     }
-    private func sendPaste(to app: NSRunningApplication, count: Int, attempts: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now()+0.055) { [weak self] in
-            guard let self, self.m.unlocked, !self.panel.isVisible, !app.isTerminated,
-                  NSPasteboard.general.changeCount == count else { return }
-            let active = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            if active == app.processIdentifier, app.isActive,
-               NSEvent.modifierFlags.intersection([.option,.shift,.control,.command]).isEmpty {
-                guard let source = CGEventSource(stateID: .privateState),
-                      let down = CGEvent(keyboardEventSource: source,virtualKey: CGKeyCode(kVK_ANSI_V),keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source,virtualKey: CGKeyCode(kVK_ANSI_V),keyDown: false) else { return }
-                down.flags = .maskCommand
-                up.flags = .maskCommand
-                down.postToPid(app.processIdentifier)
-                up.postToPid(app.processIdentifier)
-            } else if attempts > 0 && (active == app.processIdentifier || active == ProcessInfo.processInfo.processIdentifier) {
-                self.sendPaste(to: app, count: count, attempts: attempts - 1)
-            }
+    private func cancelDelivery() {
+        pendingPaste?.cancel()
+        pendingPaste = nil
+        notice?.orderOut(nil)
+        notice = nil
+    }
+    private func report(_ result: PasteDelivery.Outcome) {
+        let message: String
+        switch result {
+        case .posted, .cancelled: return
+        case .manual: message = "已复制，请在目标位置按 ⌘V"
+        case .needsPermission: message = "已复制，请按 ⌘V · 自动粘贴需要辅助功能权限"
+        }
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let host = NSHostingView(rootView: Text(message).font(.body.weight(.medium))
+            .padding(.horizontal, 18).padding(.vertical, 10).background(.background, in: Capsule()))
+        let size = host.fittingSize
+        let area = screen.visibleFrame
+        let frame = NSRect(x: area.midX - size.width / 2, y: area.maxY - size.height - 24,
+                           width: size.width, height: size.height)
+        let note = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+        note.isOpaque = false
+        note.backgroundColor = .clear
+        note.ignoresMouseEvents = true
+        note.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        note.level = .floating
+        note.hidesOnDeactivate = false
+        note.contentView = host
+        notice = note
+        note.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self, weak note] in
+            guard let self, let note, self.notice === note else { return }
+            note.orderOut(nil)
+            self.notice = nil
         }
     }
     private func handle(_ event: NSEvent) -> Bool {

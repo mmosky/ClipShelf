@@ -61,7 +61,21 @@ final class Shelf: ObservableObject {
     @Published var autoPaste = !UserDefaults.standard.bool(forKey: "copyOnly") {
         didSet { UserDefaults.standard.set(!autoPaste, forKey: "copyOnly") }
     }
-    @Published var trust = AXIsProcessTrusted()
+    @Published private(set) var mayPostEvents = false
+    var primaryAction: ShelfAction { ShelfAction(autoPaste: autoPaste) }
+    var needsPasteAccess: Bool { autoPaste && !mayPostEvents }
+
+    @discardableResult
+    func refreshPasteAccess() -> Bool {
+        let allowed = CGPreflightPostEventAccess()
+        if mayPostEvents != allowed { mayPostEvents = allowed }
+        return allowed
+    }
+
+    func requestPasteAccess() {
+        guard !refreshPasteAccess() else { return }
+        if CGRequestPostEventAccess() { refreshPasteAccess() }
+    }
     @Published var permission = NSPasteboard.AccessBehavior.default
     @Published var shortcut = Shortcut.read()
     @Published var shortcutOK = true
@@ -89,7 +103,7 @@ final class Shelf: ObservableObject {
         return matches
     }
     var current: Clip? { clips.first { $0.id == selection } }
-    var canPaste: Bool { autoPaste && trust }
+    var clipboardRevision: Int { clipboard.changeCount() }
 
     func start(at directory: URL? = nil) {
         do {
@@ -236,7 +250,7 @@ final class Shelf: ObservableObject {
         query = ""
         onlyPinned = false
         filter = nil
-        trust = AXIsProcessTrusted()
+        if autoPaste { refreshPasteAccess() }
         permission = clipboard.access()
         focus += 1
     }
@@ -327,15 +341,16 @@ final class Shelf: ObservableObject {
         jobs[id] = work
         ocr.async(execute: work)
     }
-    func copy(_ body: Payload) -> Bool {
+    func copy(_ body: Payload) -> Int? {
+        guard unlocked else { return nil }
         if case .files(let paths) = body, !paths.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
             message = "原文件已移动、删除或不可访问。"
-            return false
+            return nil
         }
         let ok = clipboard.write(body)
         seen = clipboard.changeCount()
-        if !ok { message = "无法写入剪贴板，请重试。" }
-        return ok
+        guard ok else { message = "无法写入剪贴板，请重试。"; return nil }
+        return seen
     }
     func pin(_ clip: Clip) {
         guard let vault, let i = clips.firstIndex(where: { $0.id == clip.id }) else { return }
