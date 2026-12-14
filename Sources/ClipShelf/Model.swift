@@ -8,14 +8,18 @@ enum UnlockRoute { case login, enableTouch, touch, recover, disableTouch }
 
 @MainActor
 final class Shelf: ObservableObject {
+    private let clipboard: ClipboardClient
+    private let keys: KeyStore
+    init(clipboard: ClipboardClient = .system, keys: KeyStore = .login) {
+        self.clipboard = clipboard
+        self.keys = keys
+    }
     @Published var page: Page = .locked
     @Published var fresh = false
     @Published var busy = false
     @Published private(set) var touchEnabled = false
     @Published private(set) var touchAvailable = false
     private var authentication: LAContext?
-    private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
-    private let loginBuildKey = "lastAuthorizedLoginBuild"
     @Published private(set) var clips: [Clip] = [] {
         didSet { filteredClips = nil }
     }
@@ -46,18 +50,19 @@ final class Shelf: ObservableObject {
     ) {
         didSet { UserDefaults.standard.set(backgroundOpacity, forKey: PanelLayout.opacityKey) }
     }
-    @Published var paused = UserDefaults.standard.bool(forKey: "paused") {
-        didSet {
-            UserDefaults.standard.set(paused, forKey: "paused")
-            seen = NSPasteboard.general.changeCount
-            changed?()
-        }
+    @Published private(set) var capacityBlocked = false {
+        didSet { if oldValue != capacityBlocked { changed?() } }
+    }
+    var capacityHint: String {
+        retention == .forever
+            ? "请删除部分记录，或调整保留期限。"
+            : "请取消部分置顶或删除记录。"
     }
     @Published var autoPaste = !UserDefaults.standard.bool(forKey: "copyOnly") {
         didSet { UserDefaults.standard.set(!autoPaste, forKey: "copyOnly") }
     }
     @Published var trust = AXIsProcessTrusted()
-    @Published var permission = NSPasteboard.general.accessBehavior
+    @Published var permission = NSPasteboard.AccessBehavior.default
     @Published var shortcut = Shortcut.read()
     @Published var shortcutOK = true
     @Published var recording = false
@@ -73,7 +78,7 @@ final class Shelf: ObservableObject {
     private var folder: URL?
     private let ocr = DispatchQueue(label: "local.clipshelf.vision", qos: .utility)
     private var jobs: [UUID:DispatchWorkItem] = [:]
-    private var seen = NSPasteboard.general.changeCount
+    private var seen = 0
     var unlocked: Bool { vault != nil }
     var visible: [Clip] {
         if let filteredClips { return filteredClips }
@@ -86,16 +91,15 @@ final class Shelf: ObservableObject {
     var current: Clip? { clips.first { $0.id == selection } }
     var canPaste: Bool { autoPaste && trust }
 
-    func start() {
+    func start(at directory: URL? = nil) {
         do {
-            let dir = try Vault.location()
+            let dir = try directory ?? Vault.location()
             folder = dir
             fresh = !Vault.exists(dir)
             refreshTouch()
-            // Do not surprise an upgrading user with a login-keychain password dialog.
-            if fresh || (!touchEnabled && UserDefaults.standard.string(forKey: loginBuildKey) == build) {
-                unlock(.login)
-            }
+            // Only initialize an empty vault automatically. Existing history always
+            // waits for an explicit unlock, even with an already accessible keychain.
+            if fresh { unlock(.login) }
         } catch { message = "无法访问应用支持目录，未记录任何内容。" }
     }
     func refreshTouch() {
@@ -110,7 +114,7 @@ final class Shelf: ObservableObject {
         guard route != .disableTouch || vault != nil else { return }
         guard route != .enableTouch || !touchEnabled || vault != nil else { return }
         let creating = fresh, generation = epoch
-        let current = vault
+        let current = vault, keys = self.keys
         let context = LAContext()
         authentication = context
         busy = true
@@ -140,15 +144,15 @@ final class Shelf: ObservableObject {
                         store = try TouchUnlock.unlock(at: folder, context: context)
                     case .enableTouch:
                         guard TouchUnlock.supported(context) else { throw TouchFailure.unavailable }
-                        store = try current ?? Vault.unlock(at: folder)
+                        store = try current ?? Vault.unlock(at: folder, keys: keys)
                         enrollment = try TouchUnlock.prepare(store, context: context)
                     case .disableTouch:
-                        store = try Vault.unlock(at: folder)
+                        store = try Vault.unlock(at: folder, keys: keys)
                         guard store.key == current?.key else { throw TouchFailure.mismatch }
                     case .recover:
-                        store = try Vault.unlock(at: folder)
+                        store = try Vault.unlock(at: folder, keys: keys)
                     case .login:
-                        store = try creating ? Vault.create(at: folder) : Vault.unlock(at: folder)
+                        store = try creating ? Vault.create(at: folder, keys: keys) : Vault.unlock(at: folder, keys: keys)
                     }
                     let history = try current == nil ? store.load() : nil
                     return (store, history, enrollment)
@@ -166,14 +170,12 @@ final class Shelf: ObservableObject {
                     UserDefaults.standard.removeObject(forKey: TouchUnlock.preference)
                     self.touchEnabled = false
                 }
-                if route == .login || route == .disableTouch {
-                    UserDefaults.standard.set(self.build, forKey: self.loginBuildKey)
-                }
                 if let (clips, bad) = history {
                     self.fresh = false
                     self.vault = store
                     self.clips = clips
-                    self.seen = NSPasteboard.general.changeCount
+                    // Resume from here, never importing items copied during the pause.
+                    self.seen = self.clipboard.changeCount()
                     self.showHistory()
                     self.cleanUp(in: store, now: .now)
                     if bad > 0 { self.message = "有 \(bad) 条记录未通过验证，已跳过并保留原文件。" }
@@ -199,16 +201,24 @@ final class Shelf: ObservableObject {
             }
         }
     }
-    func lock() {
+    private func invalidateAuthentication() {
         epoch = UUID()
         authentication?.invalidate()
         authentication = nil
         busy = false
+    }
+    func cancelPendingUnlock() {
+        guard !unlocked, busy else { return }
+        invalidateAuthentication()
+    }
+    func pauseAndLock() {
+        invalidateAuthentication()
         jobs.values.forEach { $0.cancel() }
         jobs.removeAll()
         thumbnails.clear()
         thumbnails = ThumbnailCache()
         vault = nil
+        capacityBlocked = false
         clips = []
         selection = nil
         query = ""
@@ -227,7 +237,7 @@ final class Shelf: ObservableObject {
         onlyPinned = false
         filter = nil
         trust = AXIsProcessTrusted()
-        permission = NSPasteboard.general.accessBehavior
+        permission = clipboard.access()
         focus += 1
     }
     func firstMatch() {
@@ -258,6 +268,7 @@ final class Shelf: ObservableObject {
     func setRetention(_ value: Retention) {
         guard let vault, retention != value else { return }
         retention = value
+        capacityBlocked = false
         UserDefaults.standard.set(value.rawValue, forKey: Retention.key)
         cleanUp(in: vault, now: .now)
     }
@@ -270,22 +281,21 @@ final class Shelf: ObservableObject {
         guard let vault else { return }
         let now = Date()
         if now >= nextCleanup { cleanUp(in: vault, now: now) }
-        guard !paused else { return }
-        let board = NSPasteboard.general
-        let access = board.accessBehavior
+        let access = clipboard.access()
         if permission != access { permission = access }
-        let count = board.changeCount
+        let count = clipboard.changeCount()
         guard count != seen else { return }
         seen = count
         // Avoid prompting on every change when macOS is set to Ask or Deny.
         guard access != .alwaysDeny && access != .ask else { return }
-        let app = NSWorkspace.shared.frontmostApplication
+        let app = clipboard.source()
         let skip = ["com.agilebits.onepassword7","com.1password.1password","com.apple.Passwords","com.bitwarden.desktop"]
-        if let bundle = app?.bundleIdentifier, skip.contains(bundle) { return }
-        guard let body = PasteboardIO.read(board), count == board.changeCount else { return }
+        if let bundle = app.id, skip.contains(bundle) { return }
+        guard let body = clipboard.read(), count == clipboard.changeCount() else { return }
         do {
-            let (clip,drop) = try Vault.plan(body, source: app?.localizedName ?? "未知来源", in: clips, retention: retention)
+            let (clip,drop) = try Vault.plan(body, source: app.name ?? "未知来源", in: clips, retention: retention)
             try vault.write(clip)
+            if capacityBlocked && !clips.contains(where: { $0.id == clip.id }) { capacityBlocked = false }
             clips.removeAll { $0.id == clip.id }
             clips.insert(clip, at: 0)
             clips.sort(by: Clip.ordered)
@@ -293,11 +303,7 @@ final class Shelf: ObservableObject {
             if selection == nil { firstMatch() }
             if case .image(let data,_) = body, clip.ocr.isEmpty { recognize(data, id: clip.id) }
         } catch VaultFailure.size { message = "单条内容超过 32 MB，未保存。" }
-        catch VaultFailure.full {
-            message = retention == .forever
-                ? "历史已满。请手动删除部分记录，或在设置中调整保留期限。"
-                : "置顶项目占满容量，请先取消部分置顶。"
-        }
+        catch VaultFailure.full { capacityBlocked = true }
         catch { message = "写入加密库失败，请检查磁盘空间和权限。" }
     }
     private func recognize(_ data: Data, id: UUID) {
@@ -326,9 +332,8 @@ final class Shelf: ObservableObject {
             message = "原文件已移动、删除或不可访问。"
             return false
         }
-        let board = NSPasteboard.general
-        let ok = PasteboardIO.write(body, to: board)
-        seen = board.changeCount
+        let ok = clipboard.write(body)
+        seen = clipboard.changeCount()
         if !ok { message = "无法写入剪贴板，请重试。" }
         return ok
     }
@@ -339,6 +344,7 @@ final class Shelf: ObservableObject {
         do {
             try vault.write(value)
             clips[i] = value
+            if !value.pinned && retention != .forever { capacityBlocked = false }
             clips.sort(by: Clip.ordered)
             if !visible.contains(where: { $0.id == selection }) { firstMatch() }
         } catch { message = "无法更新置顶状态。" }
@@ -350,6 +356,7 @@ final class Shelf: ObservableObject {
             thumbnails.discard(id)
         }
         clips.removeAll { removed.contains($0.id) }
+        if !removed.isEmpty { capacityBlocked = false }
         if let selection, removed.contains(selection) { firstMatch() }
         if removed.count != records.count { message = "部分记录未能删除，请检查文件权限。" }
     }

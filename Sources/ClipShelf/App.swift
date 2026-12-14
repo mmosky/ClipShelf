@@ -52,9 +52,10 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
             self?.handle(e) == true ? nil : e
         }
         let center = NSWorkspace.shared.notificationCenter
-        center.addObserver(self, selector: #selector(protect), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
-        center.addObserver(self, selector: #selector(protect), name: NSWorkspace.willSleepNotification, object: nil)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(protect),
+        // Keep the unlocked session alive across system transitions. Only conceal the UI.
+        center.addObserver(self, selector: #selector(concealPanel), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(concealPanel), name: NSWorkspace.willSleepNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(concealPanel),
             name: .init("com.apple.screenIsLocked"), object: nil)
         m.start()
         status()
@@ -104,9 +105,10 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         NSApp.mainMenu = bar
     }
     private func status() {
-        let symbol = !m.unlocked ? "lock.doc" : m.paused ? "pause.circle" : "list.clipboard"
+        let symbol = !m.unlocked ? "lock.doc" : m.capacityBlocked ? "exclamationmark.triangle" : "list.clipboard"
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "ClipShelf")
-        item.button?.toolTip = "ClipShelf   " + (m.shortcutOK ? m.shortcut.label : "快捷键冲突")
+        let state = !m.unlocked ? " · 等待解锁" : m.capacityBlocked ? " · 历史空间不足" : ""
+        item.button?.toolTip = "ClipShelf" + state + "   " + (m.shortcutOK ? m.shortcut.label : "快捷键冲突")
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -114,10 +116,9 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
             menu.addItem(withTitle: label, action: selector, keyEquivalent: "").target = self
         }
         let suffix = m.shortcutOK ? m.shortcut.label : "快捷键冲突"
-        add((m.unlocked ? "剪贴板历史    " : "解锁 ClipShelf    ") + suffix, #selector(openPanel))
+        add((m.unlocked ? "剪贴板历史    " : "解锁并继续记录    ") + suffix, #selector(openPanel))
         if m.unlocked {
-            add(m.paused ? "继续记录" : "暂停记录",#selector(pause))
-            add("立即锁定",#selector(protect))
+            add("暂停并锁定", #selector(pause))
             menu.addItem(.separator())
             add("设置…", #selector(settings))
         }
@@ -125,11 +126,13 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         add("退出 ClipShelf", #selector(quit))
     }
     @objc private func poll() { m.tick() }
-    @objc private func pause() { m.paused.toggle() }
+    @objc private func pause() { m.pauseAndLock(); hide(restore: false) }
     @objc private func openPanel() { show() }
     @objc private func settings() { show(); if m.unlocked { m.page = .settings } }
     @objc private func quit() { NSApp.terminate(nil) }
-    @objc private func protect() { m.lock(); hide(restore:false) }
+    @objc private func concealPanel() {
+        if panel.isVisible { hide(restore: false) }
+    }
     private func toggle() {
         if panel.isVisible && panel.isKeyWindow { hide(restore:true) } else { show() }
     }
@@ -159,7 +162,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
     private func hide(restore: Bool) {
         guard !closing else { return }
         closing = true
-        if m.busy && !m.unlocked { m.lock() }
+        if m.busy && !m.unlocked { m.cancelPendingUnlock() }
         m.recording = false
         panel.orderOut(nil)
         if m.page == .locked { m.focus += 1 }

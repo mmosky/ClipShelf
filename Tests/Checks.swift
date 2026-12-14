@@ -4,7 +4,7 @@ import CryptoKit
 
 @main
 enum Checks {
-    static func main() throws {
+    @MainActor static func main() async throws {
         var checks = 0
         func check(_ good: Bool, _ message: String) {
             if !good { print("FAIL:",message); exit(1) }
@@ -211,6 +211,74 @@ enum Checks {
         check(PasteboardIO.decode([a,b]) == .files(["/tmp/a b.txt","/tmp/abc.png"]),"multi file before preview")
         b.setData(Data(),forType:.init("org.nspasteboard.ConcealedType"))
         check(PasteboardIO.decode([a,b]) == nil,"marked multi-item")
+        // Drive end-to-end pause, unlock and capture with a private test source.
+        let sessionDir = dir.appendingPathComponent("session", isDirectory: true)
+        var sequence = 0, reads = 0
+        let board = ClipboardClient(
+            changeCount: { sequence }, access: { .alwaysAllow }, source: { (nil, "Fixture") },
+            read: { reads += 1; return .text("entry-\(sequence)") }, write: { _ in false }
+        )
+        @MainActor func waitForUnlock(_ shelf: Shelf) async throws {
+            for _ in 0..<500 where shelf.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+            check(!shelf.busy && shelf.unlocked, "explicit unlock completes")
+        }
+        let session = Shelf(clipboard: board, keys: keys)
+        session.start(at: sessionDir)
+        try await waitForUnlock(session)
+        sequence = 1
+        session.tick()
+        check(session.current?.body == .text("entry-1"), "first capture")
+        session.query = "entry"
+        session.pauseAndLock()
+        check(!session.unlocked && session.page == .locked && session.visible.isEmpty && session.query.isEmpty,
+              "manual pause releases history and locks")
+        sequence = 2
+        session.tick()
+        check(reads == 1, "no clipboard reads while paused")
+        session.unlock(.login)
+        session.cancelPendingUnlock()
+        await Task.yield()
+        check(!session.busy && !session.unlocked, "cancelled unlock stays paused")
+        session.unlock(.login)
+        try await waitForUnlock(session)
+        session.tick()
+        check(reads == 1 && session.clips.count == 1, "skip content copied while paused")
+        sequence = 3
+        session.tick()
+        check(reads == 2 && session.clips.first?.body == .text("entry-3"), "unlock resumes without a second switch")
+        let restarted = Shelf(clipboard: board, keys: keys)
+        restarted.start(at: sessionDir)
+        restarted.tick()
+        check(!restarted.busy && !restarted.unlocked && reads == 2, "restart requires an explicit unlock")
+        restarted.unlock(.login)
+        try await waitForUnlock(restarted)
+        check(restarted.clips.count == 2 && !restarted.clips.contains { $0.body == .text("entry-2") },
+              "pause gap survives encrypted reload")
+        let blocked = Shelf(clipboard: board, keys: unavailable)
+        blocked.start(at: sessionDir)
+        blocked.unlock(.login)
+        for _ in 0..<500 where blocked.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+        check(!blocked.busy && !blocked.unlocked && !blocked.message.isEmpty, "key failure stays paused")
+        let fullDir = dir.appendingPathComponent("full", isDirectory: true)
+        let fullVault = try Vault.create(at: fullDir, keys: keys)
+        for index in 0..<Vault.maxItems {
+            try fullVault.write(Clip(pinned: true, source: "Fixture", body: .text("pin-\(index)")))
+        }
+        let full = Shelf(clipboard: board, keys: keys)
+        full.start(at: fullDir)
+        full.unlock(.login)
+        try await waitForUnlock(full)
+        check(!full.capacityBlocked, "no warning before a failed capture")
+        sequence += 1
+        full.tick()
+        full.showHistory()
+        check(full.capacityBlocked && full.unlocked && full.clips.count == Vault.maxItems,
+              "a blocked background capture stays visible when the panel opens")
+        full.delete(full.clips[0])
+        check(!full.capacityBlocked, "freeing space clears warning")
+        sequence += 1
+        full.tick()
+        check(full.clips.contains { $0.body == .text("entry-\(sequence)") }, "record again after freeing space")
         print("PASS — \(checks) checks. No user clipboard, login keychain or persistent vault accessed.")
     }
 }

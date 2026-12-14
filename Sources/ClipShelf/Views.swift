@@ -93,7 +93,8 @@ struct ShelfView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             let shape = RoundedRectangle(cornerRadius: PanelLayout.cornerRadius, style: .circular)
-            if reduceTransparency || m.backgroundOpacity >= 1 {
+            // 100% is the full-strength popover material, not a different paint layer.
+            if reduceTransparency {
                 shape.fill(Color(nsColor: .windowBackgroundColor.withAlphaComponent(1)))
             } else {
                 PanelBackdrop(opacity: m.backgroundOpacity).allowsHitTesting(false)
@@ -115,7 +116,7 @@ private struct Unlock: View {
     var body: some View {
         VStack(spacing: 17) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 86, height: 86)
-            Text(m.busy ? "ClipShelf" : "已锁定").font(.title.weight(.semibold))
+            Text(m.busy ? "ClipShelf" : "记录已暂停").font(.title.weight(.semibold))
             if m.busy {
                 ProgressView().controlSize(.small)
             } else if m.touchEnabled {
@@ -125,13 +126,13 @@ private struct Unlock: View {
                 if !m.touchAvailable { Text("Touch ID 暂不可用").font(.callout) }
                 Button("使用钥匙串恢复…") { m.unlock(.recover) }.buttonStyle(.link)
                     .help("通过系统身份验证后，读取原钥匙串密钥")
-            } else if m.touchAvailable && !m.fresh {
-                Button("启用 Touch ID…", systemImage: "touchid") { confirmEnrollment = true }
-                    .buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-                Button("仅用钥匙串解锁") { m.unlock(.login) }.buttonStyle(.link)
             } else {
                 Button("使用钥匙串解锁",systemImage:"key.fill") { m.unlock(.login) }
                     .buttonStyle(.glassProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+                if m.touchAvailable && !m.fresh {
+                    Button("启用 Touch ID…", systemImage: "touchid") { confirmEnrollment = true }
+                        .buttonStyle(.link)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -322,8 +323,9 @@ private struct History: View {
             Spacer()
             if !m.shortcutOK {
                 Button("快捷键冲突") { m.page = .settings }
-            } else if m.paused {
-                Text("已暂停").foregroundStyle(.orange)
+            } else if m.capacityBlocked {
+                Button("历史空间不足", systemImage: "exclamationmark.triangle") { m.page = .settings }
+                    .foregroundStyle(.orange).help(m.capacityHint)
             } else if m.permission == .ask || m.permission == .alwaysDeny {
                 Button("允许读取剪贴板…") { m.page = .settings }
             }
@@ -421,8 +423,8 @@ private struct Preferences: View {
                     .labelStyle(.iconOnly).buttonStyle(.glass).help("返回 Esc")
                 Text("设置").font(.title2.weight(.semibold))
                 Spacer()
-                Button("立即锁定",systemImage:"lock") { m.lock() }
-                    .labelStyle(.iconOnly).buttonStyle(.glass).help("立即锁定")
+                Button("暂停并锁定", systemImage: "pause.fill") { m.pauseAndLock() }
+                    .buttonStyle(.bordered).help("解锁后继续记录")
             }.foregroundStyle(.primary).padding(.horizontal,20).padding(.bottom,12)
             Form {
                 Section {
@@ -473,7 +475,7 @@ private struct Preferences: View {
                             Button("停用…") { confirmDisable = true }
                         } else if m.touchAvailable {
                             Button("启用", systemImage: "touchid") { m.unlock(.enableTouch) }
-                                .help("锁定或重启后用指纹解锁，保留原钥匙串项目用于恢复")
+                                .help("手动暂停或重启后用指纹解锁，保留原钥匙串项目用于恢复")
                         } else {
                             Text("当前不可用").foregroundStyle(.secondary)
                         }
@@ -482,8 +484,7 @@ private struct Preferences: View {
                         ForEach(Retention.allCases, id: \.self) { item in
                             Text(item.label).tag(item)
                         }
-                    }.help("仅清理未置顶记录。永不清理时，达到容量上限后不再新增。")
-                    Toggle("暂停记录", isOn: $m.paused)
+                    }.help("置顶记录不自动清理")
                     if m.permission == .ask || m.permission == .alwaysDeny {
                         LabeledContent("剪贴板权限") {
                             Button("设置为始终允许…") {
@@ -492,11 +493,12 @@ private struct Preferences: View {
                         }
                     }
                     LabeledContent("历史记录") {
-                        Text("\(m.clips.count) 条").monospacedDigit()
-                            .help("本机加密 · 最多 300 条或 256 MiB，单条上限 32 MiB")
-                        if m.retention == .forever {
-                            Text("满 300 条或 256 MiB 后停止新增").font(.callout).foregroundStyle(.secondary)
+                        if m.capacityBlocked {
+                            Label("空间不足", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange).help(m.capacityHint)
                         }
+                        Text("\(m.clips.count) 条").monospacedDigit()
+                            .help("最多 \(Vault.maxItems) 条 · 合计 \(Vault.maxBytes / 1_048_576) MiB · 单条 \(Vault.maxItem / 1_048_576) MiB")
                         Button("清除未置顶…", role: .destructive) { m.confirmClear = true }.disabled(!m.clips.contains { !$0.pinned })
                     }
                 }
