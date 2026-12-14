@@ -35,6 +35,7 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
             NSApp.terminate(nil)
             return
         }
+        m.applyAppearance()
         configurePanel()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()

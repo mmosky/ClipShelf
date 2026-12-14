@@ -40,9 +40,35 @@ private struct WindowGrip: NSViewRepresentable {
     func updateNSView(_ nsView: GripView, context: Context) {}
 }
 
+// Standard AppKit material for the window. Liquid Glass is reserved for controls.
+private struct PanelBackdrop: NSViewRepresentable {
+    let opacity: Double
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        let r = PanelLayout.cornerRadius
+        let size = NSSize(width: 2 * r + 1, height: 2 * r + 1)
+        let mask = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        mask.resizingMode = .stretch
+        view.maskImage = mask
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.alphaValue = opacity
+    }
+}
+
 struct ShelfView: View {
     @ObservedObject var m: Shelf
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
         VStack(spacing: 0) {
             Capsule()
@@ -66,12 +92,13 @@ struct ShelfView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            // Keep the glass and adjustable tint behind the fully opaque controls.
-            let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
-            let surface = Color(nsColor: .windowBackgroundColor.withAlphaComponent(1))
-            Color.clear
-                .glassEffect(.clear, in: shape)
-                .overlay(shape.fill(surface.opacity(reduceTransparency ? 1 : m.backgroundOpacity)))
+            let shape = RoundedRectangle(cornerRadius: PanelLayout.cornerRadius, style: .circular)
+            if reduceTransparency || m.backgroundOpacity >= 1 {
+                shape.fill(Color(nsColor: .windowBackgroundColor.withAlphaComponent(1)))
+            } else {
+                PanelBackdrop(opacity: m.backgroundOpacity).allowsHitTesting(false)
+            }
+            shape.strokeBorder(.separator, lineWidth: contrast == .increased ? 1.5 : 0.5)
                 .allowsHitTesting(false)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -120,27 +147,37 @@ private struct Unlock: View {
 private struct Thumbnail: View {
     let clip: Clip
     let side: Int
+    let cache: ThumbnailCache
     @LocalState private var cg: CGImage?
     var body: some View {
         Group {
-            if let cg {
-                Image(decorative: cg, scale: 1).resizable().scaledToFit()
+            if let image = cg ?? cache[clip.id, side] ?? cache[clip.id, ThumbnailCache.small] {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
             } else {
                 Image(systemName: clip.body.kind.icon).foregroundStyle(.secondary)
             }
         }
         .task(id: clip.id) {
-            cg = nil
+            cg = cache[clip.id, side]
+            guard cg == nil else { return }
             guard case .image(let data,_) = clip.body else { return }
             let n = side
-            let result = await Task.detached(priority: .userInitiated) { Imaging.thumbnail(data, maxSide: n) }.value
-            if !Task.isCancelled { cg = result }
+            let worker = Task.detached(priority: .userInitiated) {
+                Task.isCancelled ? nil : Imaging.thumbnail(data, maxSide: n)
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let result else { return }
+            cache[clip.id, n] = result
+            cg = result
         }
     }
 }
 
 private struct Row: View {
     let clip: Clip
+    let cache: ThumbnailCache
     let active: Bool
     let index: Int
     @LocalState private var over = false
@@ -152,7 +189,7 @@ private struct Row: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 9).fill(tint.opacity(0.12))
                 if clip.body.kind == .image {
-                    Thumbnail(clip: clip, side: 90).clipShape(.rect(cornerRadius: 8))
+                    Thumbnail(clip: clip, side: ThumbnailCache.small, cache: cache).clipShape(.rect(cornerRadius: 8))
                 } else {
                     Image(systemName: clip.body.kind.icon).font(.system(size: 16, weight: .medium)).foregroundStyle(tint)
                 }
@@ -165,12 +202,12 @@ private struct Row: View {
                     Text(PanelLayout.timeLabel(clip.date))
                         .monospacedDigit().lineLimit(1).fixedSize()
                         .help(clip.date.formatted(date: .abbreviated, time: .standard))
-                }.font(.system(size: 12)).foregroundStyle(.primary.opacity(0.78))
+                }.font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 1)
             if clip.pinned { Image(systemName: "pin.fill").foregroundStyle(.orange).font(.caption) }
             if index < 9 && (active || over) {
-                Text("⌘" + String(index+1)).font(.callout.monospacedDigit()).foregroundStyle(.primary.opacity(0.78))
+                Text("⌘" + String(index+1)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
             }
         }.padding(.horizontal, 10).frame(height: 56)
         .background(active ? Color.accentColor.opacity(0.20) : Color.primary.opacity(over ? 0.065 : 0), in: .rect(cornerRadius: 13))
@@ -180,18 +217,21 @@ private struct Row: View {
 
 private struct Preview: View {
     let clip: Clip
+    let cache: ThumbnailCache
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Group {
                 switch clip.body {
                 case .text(let text):
                     ScrollView {
-                        Text(String(text.prefix(16000))).font(.system(size: 15)).lineSpacing(4)
+                        let prefix = text.prefix(16000)
+                        Text(String(prefix)).font(.system(size: 15)).lineSpacing(4)
                             .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                        if text.utf8.count > 16000 && text.count > 16000 { Text("预览已截断").font(.callout).help("复制或粘贴时使用全文") }
+                        if prefix.endIndex != text.endIndex { Text("预览已截断").font(.callout).help("复制或粘贴时使用全文") }
                     }
                 case .image:
-                    Thumbnail(clip: clip, side: 1000).frame(maxWidth: .infinity,maxHeight: .infinity)
+                    Thumbnail(clip: clip, side: ThumbnailCache.large, cache: cache)
+                        .frame(maxWidth: .infinity,maxHeight: .infinity)
                     if !clip.ocr.isEmpty {
                         Text(clip.ocr).lineLimit(3).textSelection(.enabled).font(.body).foregroundStyle(.primary.opacity(0.85))
                     }
@@ -199,11 +239,11 @@ private struct Preview: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             ForEach(paths.indices, id: \.self) { i in
-                                let url = URL(fileURLWithPath: paths[i])
+                                let url = URL(fileURLWithPath: paths[i], isDirectory: false)
                                 Label {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(url.lastPathComponent).fontWeight(.medium).lineLimit(2)
-                                        Text(url.deletingLastPathComponent().path).font(.callout).foregroundStyle(.primary.opacity(0.78)).lineLimit(2).truncationMode(.middle)
+                                        Text(url.deletingLastPathComponent().path).font(.callout).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                                     }
                                 } icon: { Image(systemName: "doc.fill").foregroundStyle(.orange).font(.title2) }
                             }
@@ -219,10 +259,38 @@ private struct Preview: View {
                 Spacer()
                 if case .files(let paths) = clip.body { Text("\(paths.count) 个项目") }
                 else { Text(ByteCountFormatter.string(fromByteCount: Int64(clip.body.size), countStyle: .file)) }
-            }.font(.callout).foregroundStyle(.primary.opacity(0.8))
+            }.font(.callout).foregroundStyle(.secondary)
         }
         .padding(17).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.background.opacity(0.37), in: .rect(cornerRadius: 17))
+        .background(.primary.opacity(0.045), in: .rect(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(.separator, lineWidth: 0.5).allowsHitTesting(false) }
+    }
+}
+
+// Select on mouse-down instead of waiting for a competing double-tap recognizer.
+// AppKit supplies the user's double-click timing. Pass other events to SwiftUI.
+private struct RowInteraction: NSViewRepresentable {
+    let select: () -> Void
+    let use: () -> Void
+    final class Surface: NSView {
+        var select: (() -> Void)?
+        var use: (() -> Void)?
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent,
+                  event.type == .leftMouseDown || event.type == .leftMouseUp || event.type == .leftMouseDragged,
+                  !event.modifierFlags.contains(.control) else { return nil }
+            return super.hitTest(point)
+        }
+        override func mouseDown(with event: NSEvent) { select?() }
+        override func mouseUp(with event: NSEvent) {
+            if event.clickCount == 2, bounds.contains(convert(event.locationInWindow, from: nil)) { use?() }
+        }
+    }
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) {
+        view.select = select
+        view.use = use
     }
 }
 
@@ -232,17 +300,16 @@ private struct History: View {
     private var bar: some View {
         HStack(spacing: 13) {
             Image(systemName: "magnifyingglass").font(.system(size: 21)).foregroundStyle(.secondary)
-            TextField("搜索剪贴板", text: $m.query, prompt: Text("搜索剪贴板").foregroundStyle(.primary.opacity(0.72)))
+            TextField("搜索剪贴板", text: $m.query)
                 .textFieldStyle(.plain).font(.system(size: 19)).focused($typing)
                 .disableAutocorrection(true)
                 .help("搜索文本、图片文字、文件名或来源")
             if !m.query.isEmpty {
                 Button("清空",systemImage: "xmark.circle.fill") { m.query = ""; typing = true }.labelStyle(.iconOnly).buttonStyle(.plain)
             }
-            Button(m.paused ? "继续记录" : "暂停记录",systemImage: m.paused ? "play.fill" : "pause.fill") { m.paused.toggle() }
-                .labelStyle(.iconOnly).buttonStyle(.glass).help(m.paused ? "继续记录" : "暂停记录")
             Button("设置",systemImage: "gearshape") { m.page = .settings; m.message = "" }
-                .labelStyle(.iconOnly).buttonStyle(.glass).help("设置 ⌘,")
+                .labelStyle(.iconOnly).buttonStyle(.glass).controlSize(.large)
+                .foregroundStyle(.primary).help("设置 ⌘,")
         }.padding(.horizontal,22).padding(.bottom,14)
     }
     private var filters: some View {
@@ -250,8 +317,8 @@ private struct History: View {
             Picker("类型", selection: $m.filter) {
                 Text("全部").tag(Kind?.none)
                 ForEach(Kind.allCases, id: \.self) { kind in Text(kind.rawValue).tag(Optional(kind)) }
-            }.labelsHidden().pickerStyle(.segmented).frame(width: 262)
-            Toggle(isOn: $m.onlyPinned) { Label("置顶",systemImage: "pin.fill") }.toggleStyle(.button).controlSize(.small)
+            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            Toggle(isOn: $m.onlyPinned) { Label("置顶",systemImage: "pin.fill") }.toggleStyle(.button)
             Spacer()
             if !m.shortcutOK {
                 Button("快捷键冲突") { m.page = .settings }
@@ -267,9 +334,19 @@ private struct History: View {
             ScrollView {
                 LazyVStack(spacing: 3) {
                     ForEach(Array(list.enumerated()), id: \.element.id) { i, clip in
-                        Row(clip: clip, active: m.selection == clip.id, index: i)
-                            .onTapGesture(count: 2) { m.deliver?(clip,false) }
-                            .onTapGesture { m.selection = clip.id; typing = true }
+                        Row(clip: clip, cache: m.thumbnails, active: m.selection == clip.id, index: i)
+                            .overlay {
+                                RowInteraction {
+                                    if m.selection != clip.id { m.selection = clip.id }
+                                    typing = true
+                                } use: {
+                                    if m.selection == clip.id { m.deliver?(clip, false) }
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(m.selection == clip.id ? [.isButton, .isSelected] : .isButton)
+                            .accessibilityAction { m.selection = clip.id }
+                            .accessibilityAction(named: "使用") { m.deliver?(clip, false) }
                             .contextMenu {
                                 Button("复制") { m.deliver?(clip,true) }
                                 Button(clip.pinned ? "取消置顶" : "置顶") { m.pin(clip) }
@@ -298,7 +375,7 @@ private struct History: View {
                     GeometryReader { g in
                         HStack(spacing: 10) {
                             records(list).frame(width: g.size.width * 0.52)
-                            if let clip = m.current { Preview(clip: clip).id(clip.id) }
+                            if let clip = m.current { Preview(clip: clip, cache: m.thumbnails).id(clip.id) }
                         }
                     }
                 }.padding(.leading,8).padding(.trailing,17).padding(.bottom,10)
@@ -326,6 +403,17 @@ private struct Preferences: View {
     @ObservedObject var m: Shelf
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @LocalState private var confirmDisable = false
+    @LocalState private var pendingRetention: Retention?
+    private var retentionChoice: Binding<Retention> {
+        Binding(get: { m.retention }, set: { choice in
+            guard choice != m.retention else { return }
+            if choice.expired(in: m.clips, now: .now).isEmpty {
+                m.setRetention(choice)
+            } else {
+                pendingRetention = choice
+            }
+        })
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -335,9 +423,14 @@ private struct Preferences: View {
                 Spacer()
                 Button("立即锁定",systemImage:"lock") { m.lock() }
                     .labelStyle(.iconOnly).buttonStyle(.glass).help("立即锁定")
-            }.padding(.horizontal,20).padding(.bottom,12)
+            }.foregroundStyle(.primary).padding(.horizontal,20).padding(.bottom,12)
             Form {
                 Section {
+                    Picker("外观", selection: $m.appearance) {
+                        ForEach(PanelAppearance.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }.pickerStyle(.segmented)
                     LabeledContent("背景不透明度") {
                         if reduceTransparency {
                             Text("系统已开启「降低透明度」")
@@ -352,6 +445,8 @@ private struct Preferences: View {
                             }.labelStyle(.iconOnly).help("还原为 90%")
                         }
                     }
+                }
+                Section {
                     LabeledContent("全局快捷键") {
                         Button(m.recording ? "按下组合键…" : m.shortcut.label) { m.recording.toggle() }
                             .help("按住至少两个修饰键，再按字母、数字、空格或 F 键。Esc 取消")
@@ -383,6 +478,11 @@ private struct Preferences: View {
                             Text("当前不可用").foregroundStyle(.secondary)
                         }
                     }
+                    Picker("历史保留期限", selection: retentionChoice) {
+                        ForEach(Retention.allCases, id: \.self) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }.help("仅清理未置顶记录。永不清理时，达到容量上限后不再新增。")
                     Toggle("暂停记录", isOn: $m.paused)
                     if m.permission == .ask || m.permission == .alwaysDeny {
                         LabeledContent("剪贴板权限") {
@@ -394,10 +494,23 @@ private struct Preferences: View {
                     LabeledContent("历史记录") {
                         Text("\(m.clips.count) 条").monospacedDigit()
                             .help("本机加密 · 最多 300 条或 256 MiB，单条上限 32 MiB")
+                        if m.retention == .forever {
+                            Text("满 300 条或 256 MiB 后停止新增").font(.callout).foregroundStyle(.secondary)
+                        }
                         Button("清除未置顶…", role: .destructive) { m.confirmClear = true }.disabled(!m.clips.contains { !$0.pinned })
                     }
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
+        }
+        .alert("更改历史保留期限？", isPresented: Binding(
+            get: { pendingRetention != nil },
+            set: { if !$0 { pendingRetention = nil } }
+        ), presenting: pendingRetention) { choice in
+            Button("取消", role: .cancel) {}
+            Button("更改并清理", role: .destructive) { m.setRetention(choice) }
+        } message: { choice in
+            let count = choice.expired(in: m.clips, now: .now).count
+            Text("改为 \(choice.label) 将立即删除 \(count) 条过期记录。置顶内容和原始文件会保留。")
         }
         .alert("清除全部未置顶记录？", isPresented: $m.confirmClear) {
             Button("取消",role:.cancel) {}

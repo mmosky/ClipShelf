@@ -106,6 +106,38 @@ enum Checks {
         check(try Vault.unlock(at: dir, keys: keys).key == db.key, "original recovery key retained")
         try db.delete(clips[2].id)
         check(try db.load().0.isEmpty, "remove")
+        // Simulate expiry on an unlocked v1 store, including the exact boundary.
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let day: TimeInterval = 86_400
+        let old = Clip(date: now - 30 * day, source: "Fixture", body: values[0])
+        let recent = Clip(date: now - 30 * day + 1, source: "Fixture", body: values[1])
+        let saved = Clip(date: now - 400 * day, pinned: true, source: "Fixture", body: values[2])
+        let history = [saved, recent, old]
+        check(Retention(preference: nil) == .month && Retention(preference: 99) == .month, "default retention")
+        check(Retention(preference: 0) == .forever, "persisted never is not the default")
+        for policy in Retention.allCases {
+            check(Retention(preference: policy.rawValue) == policy, "retention round trip")
+            let due = policy.expired(in: history, now: now)
+            check(!due.contains(saved), "pins never expire")
+            if policy != .forever {
+                let boundary = old.date + Double(policy.rawValue) * day
+                check(policy.expired(in: [old], now: boundary - 1).isEmpty, "before expiry")
+                check(policy.expired(in: [old], now: boundary) == [old], "on expiry")
+            } else {
+                check(policy.expired(in: history, now: now + 1000 * day).isEmpty, "no age eviction")
+            }
+        }
+        for record in history { try db.write(record) }
+        let loaded = try db2.load().0
+        let due = Retention.month.expired(in: loaded, now: now)
+        check(due == [old], "only expired unpinned records")
+        check(db.deleteRecords(due) == [old.id], "remove ciphertext")
+        let remaining = try db2.load()
+        check(remaining.0 == [saved, recent] && remaining.1 == 2, "retain recent, pinned and unreadable blobs")
+        check(Retention.week.expired(in: remaining.0, now: now) == [recent], "shorter retention")
+        check(db.deleteRecords([old, recent]) == [recent.id], "partial deletion never hides failures")
+        let (refreshed, _) = try Vault.plan(values[0], source: "Again", in: [old])
+        check(refreshed.id == old.id && Retention.month.expired(in: [refreshed], now: .now).isEmpty, "copy refreshes age")
         check(clips[0].matches(["secret","绝密","PrivateTest"]), "source and text search")
         check(clips[1].matches(["ocr_result"]), "image search")
         check(clips[2].matches(["收据","PrivateFile"]), "file search")
@@ -118,13 +150,33 @@ enum Checks {
         lots[0].pinned = true
         let (_,drop) = try Vault.plan(.text("unseen"),source:"Example",in:lots)
         check(drop.map(\.id) == [lots[1].id], "retention")
+        rejects("never silently evict at capacity") {
+            _ = try Vault.plan(.text("unseen"), source: "Test", in: lots, retention: .forever)
+        }
+        let (same, none) = try Vault.plan(lots[1].body, source: "Test", in: lots, retention: .forever)
+        check(same.id == lots[1].id && none.isEmpty, "allow duplicates at capacity")
         for i in lots.indices { lots[i].pinned = true }
         rejects("pinned full") { _ = try Vault.plan(.text("unseen"),source:"Test",in:lots) }
         rejects("size") { _ = try Vault.plan(.image(Data(count: Vault.maxItem+1),"public.png"),source:"Test",in:[]) }
         check(Imaging.thumbnail(img,maxSide:16)?.width == 16,"image thumbnail")
+        let cache = ThumbnailCache()
+        cache[old.id, ThumbnailCache.small] = Imaging.thumbnail(img, maxSide: 16)
+        cache[old.id, ThumbnailCache.large] = Imaging.thumbnail(img, maxSide: 32)
+        check(cache[old.id, ThumbnailCache.small]?.width == 16, "separate thumbnail sizes")
+        check(cache[old.id, ThumbnailCache.large]?.width == 32, "reusable larger preview")
+        cache.discard(old.id)
+        check(cache[old.id, ThumbnailCache.large] == nil && cache[old.id, ThumbnailCache.small] == nil, "discard deleted preview")
+        cache[saved.id, ThumbnailCache.small] = Imaging.thumbnail(img, maxSide: 16)
+        cache.clear()
+        check(cache[saved.id, ThumbnailCache.small] == nil, "clear previews when locking")
         check(!PasteboardIO.allowed(["public.text","org.nspasteboard.ConcealedType"]), "concealed")
         check(!PasteboardIO.allowed(["org.nspasteboard.TransientType"]), "transient")
         check(Shortcut.standard.label == "⌃⇧V", "default keys")
+        check(PanelAppearance(preference: nil).overrideName == nil, "follow system by default")
+        check(PanelAppearance(preference: "dark").overrideName == .darkAqua, "force dark")
+        check(PanelAppearance(preference: "light").overrideName == .aqua, "force light")
+        check(PanelAppearance(preference: "system").overrideName == nil, "remove override")
+        check(PanelAppearance(preference: "unknown") == .system, "recover invalid appearance")
         check(PanelLayout.opacity(nil) == 0.90, "default opacity")
         check(PanelLayout.opacity(.nan) == 0.90, "invalid setting uses the legible default")
         check(PanelLayout.opacity(0.45) == 0.45, "custom opacity")

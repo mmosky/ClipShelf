@@ -16,12 +16,31 @@ final class Shelf: ObservableObject {
     private var authentication: LAContext?
     private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
     private let loginBuildKey = "lastAuthorizedLoginBuild"
-    @Published var clips: [Clip] = []
+    @Published private(set) var clips: [Clip] = [] {
+        didSet { filteredClips = nil }
+    }
+    // Selection, focus and hover changes must not rescan the entire searchable history.
+    private var filteredClips: [Clip]?
+    private(set) var thumbnails = ThumbnailCache()
     @Published var query = "" { didSet { if oldValue != query { firstMatch() } } }
     @Published var filter: Kind? { didSet { firstMatch() } }
     @Published var onlyPinned = false { didSet { firstMatch() } }
     @Published var selection: UUID?
     @Published var message = ""
+    @Published var appearance = PanelAppearance(preference: UserDefaults.standard.string(forKey: PanelAppearance.key)) {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: PanelAppearance.key)
+            applyAppearance()
+        }
+    }
+    func applyAppearance() {
+        // nil removes the app override so windows follow live system appearance changes.
+        NSApp.appearance = appearance.overrideName.flatMap { NSAppearance(named: $0) }
+    }
+    @Published private(set) var retention = Retention(
+        preference: UserDefaults.standard.object(forKey: Retention.key) as? Int
+    )
+    private var nextCleanup = Date.distantPast
     @Published var backgroundOpacity = PanelLayout.opacity(
         UserDefaults.standard.object(forKey: PanelLayout.opacityKey) as? Double
     ) {
@@ -57,8 +76,12 @@ final class Shelf: ObservableObject {
     private var seen = NSPasteboard.general.changeCount
     var unlocked: Bool { vault != nil }
     var visible: [Clip] {
+        if let filteredClips { return filteredClips }
+        if query.isEmpty && filter == nil && !onlyPinned { return clips }
         let words = query.split(whereSeparator: { $0.isWhitespace })
-        return clips.filter { (filter == nil || filter == $0.body.kind) && (!onlyPinned || $0.pinned) && $0.matches(words) }
+        let matches = clips.filter { (filter == nil || filter == $0.body.kind) && (!onlyPinned || $0.pinned) && $0.matches(words) }
+        filteredClips = matches
+        return matches
     }
     var current: Clip? { clips.first { $0.id == selection } }
     var canPaste: Bool { autoPaste && trust }
@@ -152,6 +175,7 @@ final class Shelf: ObservableObject {
                     self.clips = clips
                     self.seen = NSPasteboard.general.changeCount
                     self.showHistory()
+                    self.cleanUp(in: store, now: .now)
                     if bad > 0 { self.message = "有 \(bad) 条记录未通过验证，已跳过并保留原文件。" }
                     self.changed?()
                 }
@@ -182,6 +206,8 @@ final class Shelf: ObservableObject {
         busy = false
         jobs.values.forEach { $0.cancel() }
         jobs.removeAll()
+        thumbnails.clear()
+        thumbnails = ThumbnailCache()
         vault = nil
         clips = []
         selection = nil
@@ -204,7 +230,10 @@ final class Shelf: ObservableObject {
         permission = NSPasteboard.general.accessBehavior
         focus += 1
     }
-    func firstMatch() { selection = visible.first?.id }
+    func firstMatch() {
+        filteredClips = nil
+        selection = visible.first?.id
+    }
     func move(_ delta: Int) {
         let rows = visible
         guard !rows.isEmpty else { return }
@@ -226,8 +255,22 @@ final class Shelf: ObservableObject {
             changed?()
         } else { message = "快捷键已被占用，请换一组。原快捷键保持不变。" }
     }
+    func setRetention(_ value: Retention) {
+        guard let vault, retention != value else { return }
+        retention = value
+        UserDefaults.standard.set(value.rawValue, forKey: Retention.key)
+        cleanUp(in: vault, now: .now)
+    }
+    private func cleanUp(in vault: Vault, now: Date) {
+        nextCleanup = now.addingTimeInterval(60)
+        let expired = retention.expired(in: clips, now: now)
+        if !expired.isEmpty { remove(expired, from: vault) }
+    }
     func tick() {
-        guard let vault, !paused else { return }
+        guard let vault else { return }
+        let now = Date()
+        if now >= nextCleanup { cleanUp(in: vault, now: now) }
+        guard !paused else { return }
         let board = NSPasteboard.general
         let access = board.accessBehavior
         if permission != access { permission = access }
@@ -241,16 +284,20 @@ final class Shelf: ObservableObject {
         if let bundle = app?.bundleIdentifier, skip.contains(bundle) { return }
         guard let body = PasteboardIO.read(board), count == board.changeCount else { return }
         do {
-            let (clip,drop) = try Vault.plan(body, source: app?.localizedName ?? "未知来源", in: clips)
+            let (clip,drop) = try Vault.plan(body, source: app?.localizedName ?? "未知来源", in: clips, retention: retention)
             try vault.write(clip)
             clips.removeAll { $0.id == clip.id }
             clips.insert(clip, at: 0)
             clips.sort(by: Clip.ordered)
-            for old in drop { try remove(old, from: vault) }
+            if !drop.isEmpty { remove(drop, from: vault) }
             if selection == nil { firstMatch() }
             if case .image(let data,_) = body, clip.ocr.isEmpty { recognize(data, id: clip.id) }
         } catch VaultFailure.size { message = "单条内容超过 32 MB，未保存。" }
-        catch VaultFailure.full { message = "置顶项目占满容量，请先取消部分置顶。" }
+        catch VaultFailure.full {
+            message = retention == .forever
+                ? "历史已满。请手动删除部分记录，或在设置中调整保留期限。"
+                : "置顶项目占满容量，请先取消部分置顶。"
+        }
         catch { message = "写入加密库失败，请检查磁盘空间和权限。" }
     }
     private func recognize(_ data: Data, id: UUID) {
@@ -296,19 +343,22 @@ final class Shelf: ObservableObject {
             if !visible.contains(where: { $0.id == selection }) { firstMatch() }
         } catch { message = "无法更新置顶状态。" }
     }
-    private func remove(_ clip: Clip, from vault: Vault) throws {
-        try vault.delete(clip.id)
-        jobs.removeValue(forKey: clip.id)?.cancel()
-        clips.removeAll { $0.id == clip.id }
-        if selection == clip.id { firstMatch() }
+    private func remove(_ records: [Clip], from vault: Vault) {
+        let removed = vault.deleteRecords(records)
+        for id in removed {
+            jobs.removeValue(forKey: id)?.cancel()
+            thumbnails.discard(id)
+        }
+        clips.removeAll { removed.contains($0.id) }
+        if let selection, removed.contains(selection) { firstMatch() }
+        if removed.count != records.count { message = "部分记录未能删除，请检查文件权限。" }
     }
     func delete(_ clip: Clip) {
         guard let vault else { return }
-        do { try remove(clip, from: vault) } catch { message = "删除失败，请检查文件权限。" }
+        remove([clip], from: vault)
     }
     func clear() {
         guard let vault else { return }
-        do { for clip in clips where !clip.pinned { try remove(clip, from: vault) } }
-        catch { message = "部分记录未能删除。" }
+        remove(clips.filter { !$0.pinned }, from: vault)
     }
 }

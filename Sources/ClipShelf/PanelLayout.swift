@@ -1,9 +1,35 @@
-import Foundation
+import AppKit
+
+enum PanelAppearance: String, CaseIterable {
+    case system, light, dark
+    static let key = "panelAppearance"
+
+    init(preference: String?) {
+        self = preference.flatMap(Self.init(rawValue:)) ?? .system
+    }
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var overrideName: NSAppearance.Name? {
+        switch self {
+        case .system: return nil
+        case .light: return .aqua
+        case .dark: return .darkAqua
+        }
+    }
+}
 
 enum PanelLayout {
     static let defaultOpacity = 0.90
     static let opacityRange = 0.20...1.0
     static let opacityKey = "panelBackgroundOpacity"
+    static let cornerRadius: CGFloat = 28
 
     static func opacity(_ value: Double?) -> Double {
         guard let value, value.isFinite else { return defaultOpacity }

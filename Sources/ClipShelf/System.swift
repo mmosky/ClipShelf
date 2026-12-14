@@ -52,6 +52,33 @@ enum PasteboardIO {
     }
 }
 
+// One cache per unlocked session. Only downsampled pixels are kept, never files.
+final class ThumbnailCache {
+    private let images = NSCache<NSString, CGImage>()
+    static let small = 90
+    static let large = 1000
+    init() {
+        images.totalCostLimit = 24 * 1024 * 1024
+        images.countLimit = 100
+    }
+    subscript(id: UUID, side: Int) -> CGImage? {
+        get { images.object(forKey: "\(id):\(side)" as NSString) }
+        set {
+            let key = "\(id):\(side)" as NSString
+            if let image = newValue {
+                images.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+            } else {
+                images.removeObject(forKey: key)
+            }
+        }
+    }
+    func discard(_ id: UUID) {
+        self[id, Self.small] = nil
+        self[id, Self.large] = nil
+    }
+    func clear() { images.removeAllObjects() }
+}
+
 enum Imaging {
     static func thumbnail(_ data: Data, maxSide: Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }

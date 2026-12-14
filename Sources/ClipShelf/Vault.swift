@@ -24,10 +24,6 @@ enum Payload: Codable, Equatable {
         case .files(let paths): return paths.reduce(0) { $0 + $1.utf8.count }
         }
     }
-    var names: [String] {
-        if case .files(let paths) = self { return paths.map { URL(fileURLWithPath: $0).lastPathComponent } }
-        return []
-    }
 }
 
 struct Clip: Codable, Identifiable, Equatable {
@@ -41,7 +37,10 @@ struct Clip: Codable, Identifiable, Equatable {
         switch body {
         case .text(let text):
             return String(text.prefix(240)).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        case .files: return body.names.joined(separator: "、")
+        case .files(let paths):
+            // A one-line title doesn't need a filesystem lookup for every path.
+            let names = paths.prefix(4).map { URL(fileURLWithPath: $0, isDirectory: false).lastPathComponent }
+            return names.joined(separator: "、") + (paths.count > names.count ? "…" : "")
         case .image: return ocr.isEmpty ? "图片" : String(ocr.prefix(120)).replacingOccurrences(of: "\n", with: " ")
         }
     }
@@ -60,6 +59,25 @@ struct Clip: Codable, Identifiable, Equatable {
     static func ordered(_ a: Clip, _ b: Clip) -> Bool {
         if a.pinned != b.pinned { return a.pinned }
         return a.date > b.date
+    }
+}
+
+enum Retention: Int, CaseIterable {
+    case day = 1, week = 7, fortnight = 14, month = 30, quarter = 90
+    case halfYear = 180, year = 365, forever = 0
+
+    static let key = "historyRetentionDays"
+    init(preference: Int?) {
+        // Missing is distinct from an explicit zero (keep forever).
+        self = preference.flatMap(Self.init(rawValue:)) ?? .month
+    }
+
+    var label: String { self == .forever ? "永不清理" : "\(rawValue) 天" }
+
+    func expired(in clips: [Clip], now: Date) -> [Clip] {
+        guard self != .forever else { return [] }
+        let cutoff = now.addingTimeInterval(-Double(rawValue) * 86_400)
+        return clips.filter { !$0.pinned && $0.date <= cutoff }
     }
 }
 
@@ -129,6 +147,17 @@ struct Vault {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
     func delete(_ id: UUID) throws { try FileManager.default.removeItem(at: path(id)) }
+    // Only drop successfully deleted ciphertext from memory. Other records can be retried.
+    func deleteRecords(_ records: [Clip]) -> Set<UUID> {
+        var removed = Set<UUID>()
+        for record in records {
+            do {
+                try delete(record.id)
+                removed.insert(record.id)
+            } catch { continue }
+        }
+        return removed
+    }
     func read(_ id: UUID) throws -> Clip {
         let url = path(id)
         let attr = try url.resourceValues(forKeys: [.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
@@ -149,7 +178,8 @@ struct Vault {
         }
         return (result.sorted(by: Clip.ordered), failures)
     }
-    static func plan(_ body: Payload, source: String, in clips: [Clip]) throws -> (Clip, [Clip]) {
+    static func plan(_ body: Payload, source: String, in clips: [Clip],
+                     retention: Retention = .month) throws -> (Clip, [Clip]) {
         let size = body.size
         guard size <= maxItem else { throw VaultFailure.size }
         var clip = clips.first { $0.body == body } ?? Clip(source: source, body: body)
@@ -159,7 +189,7 @@ struct Vault {
         var bytes = rest.reduce(size) { $0 + $1.body.size }
         var evict: [Clip] = []
         while rest.count >= maxItems || bytes > maxBytes {
-            guard let old = rest.last, !old.pinned else { throw VaultFailure.full }
+            guard retention != .forever, let old = rest.last, !old.pinned else { throw VaultFailure.full }
             bytes -= old.body.size
             evict.append(rest.removeLast())
         }
