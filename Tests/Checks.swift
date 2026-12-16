@@ -67,7 +67,7 @@ enum Checks {
         broken[14] ^= 4
         try broken.write(to:first)
         rejects("tamper") { _ = try db.read(clips[0].id) }
-        let (good, bad) = try db.load()
+        let (good, bad, _) = try db.load()
         check(bad == 2 && good.count == 1, "isolate damage")
         // Substitute a disposable software P-256 key only for the hardware operation.
         // Exercise the actual ECDH, HKDF, AES-GCM, serialization and v1 header checks.
@@ -137,7 +137,7 @@ enum Checks {
         check(remaining.0 == [saved, recent] && remaining.1 == 2, "retain recent, pinned and unreadable blobs")
         check(Retention.week.expired(in: remaining.0, now: now) == [recent], "shorter retention")
         check(db.deleteRecords([old, recent]) == [recent.id], "partial deletion never hides failures")
-        let (refreshed, _) = try Vault.plan(values[0], source: "Again", in: [old])
+        let refreshed = Vault.capture(values[0], source: "Again", in: [old])
         check(refreshed.id == old.id && Retention.month.expired(in: [refreshed], now: .now).isEmpty, "copy refreshes age")
         check(clips[0].matches(["secret","绝密","PrivateTest"]), "source and text search")
         check(clips[1].matches(["ocr_result"]), "image search")
@@ -145,20 +145,8 @@ enum Checks {
         check(!clips[2].matches(["12345"]), "unmatched")
         var pinned = clips[0]
         pinned.pinned = true
-        let (dedup,_) = try Vault.plan(values[0],source:"Again",in:[pinned])
+        let dedup = Vault.capture(values[0],source:"Again",in:[pinned])
         check(dedup.pinned && dedup.id == pinned.id, "dedup preserves pin")
-        var lots = (0..<300).map { Clip(date:Date(timeIntervalSince1970:Double($0)),source:"Fixture",body:.text(String($0))) }
-        lots[0].pinned = true
-        let (_,drop) = try Vault.plan(.text("unseen"),source:"Example",in:lots)
-        check(drop.map(\.id) == [lots[1].id], "retention")
-        rejects("never silently evict at capacity") {
-            _ = try Vault.plan(.text("unseen"), source: "Test", in: lots, retention: .forever)
-        }
-        let (same, none) = try Vault.plan(lots[1].body, source: "Test", in: lots, retention: .forever)
-        check(same.id == lots[1].id && none.isEmpty, "allow duplicates at capacity")
-        for i in lots.indices { lots[i].pinned = true }
-        rejects("pinned full") { _ = try Vault.plan(.text("unseen"),source:"Test",in:lots) }
-        rejects("size") { _ = try Vault.plan(.image(Data(count: Vault.maxItem+1),"public.png"),source:"Test",in:[]) }
         check(Imaging.thumbnail(img,maxSide:16)?.width == 16,"image thumbnail")
         let cache = ThumbnailCache()
         cache[old.id, ThumbnailCache.small] = Imaging.thumbnail(img, maxSide: 16)
@@ -304,24 +292,57 @@ enum Checks {
         check(!blocked.busy && !blocked.unlocked && !blocked.message.isEmpty, "key failure stays paused")
         let fullDir = dir.appendingPathComponent("full", isDirectory: true)
         let fullVault = try Vault.create(at: fullDir, keys: keys)
-        for index in 0..<Vault.maxItems {
-            try fullVault.write(Clip(pinned: true, source: "Fixture", body: .text("pin-\(index)")))
+        for index in 0..<300 {
+            try fullVault.write(Clip(pinned: index == 0, source: "Fixture", body: .text("entry-test-\(index)")))
         }
-        let full = Shelf(clipboard: board, keys: keys)
+        func diskBytes() throws -> Int {
+            let files = try fm.contentsOfDirectory(at: fullDir, includingPropertiesForKeys: [.fileSizeKey])
+            return try files.filter { $0.pathExtension == "clip" }.reduce(0) {
+                $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+        }
+        let priorRetention = UserDefaults.standard.object(forKey: Retention.key)
+        defer { UserDefaults.standard.set(priorRetention, forKey: Retention.key) }
+        UserDefaults.standard.set(Retention.month.rawValue, forKey: Retention.key)
+        var fixture = board
+        var payload = Payload.text("new entry")
+        fixture.read = { payload }
+        let full = Shelf(clipboard: fixture, keys: keys)
         full.start(at: fullDir)
         full.unlock(.login)
         try await waitForUnlock(full)
-        check(!full.capacityBlocked, "no warning before a failed capture")
+        check(try full.historyBytes == diskBytes(), "loaded bytes match encrypted files")
         sequence += 1
         full.tick()
-        full.showHistory()
-        check(full.capacityBlocked && full.unlocked && full.clips.count == Vault.maxItems,
-              "a blocked background capture stays visible when the panel opens")
-        full.delete(full.clips[0])
-        check(!full.capacityBlocked, "freeing space clears warning")
+        check(full.clips.count == 301 && !full.captureFailed, "finite retention keeps 301 records")
+        full.setRetention(.forever)
         sequence += 1
         full.tick()
-        check(full.clips.contains { $0.body == .text("entry-\(sequence)") }, "record again after freeing space")
+        check(try full.clips.count == 301 && full.historyBytes == diskBytes(), "duplicate replaces its byte count")
+        full.pin(full.clips[1])
+        check(try full.historyBytes == diskBytes(), "pin updates bytes")
+        // Use text to avoid triggering Vision on synthetic image data.
+        for i in 0..<7 {
+            payload = .text(String(repeating: String(i), count: 37 * 1024 * 1024))
+            sequence += 1
+            full.tick()
+        }
+        check(try full.clips.count == 308 && full.historyBytes > 256 * 1024 * 1024
+              && full.historyBytes == diskBytes(), "keep large records above former item and total limits")
+        full.setRetention(.month)
+        payload = .text("after policy change")
+        sequence += 1
+        full.tick()
+        check(full.clips.count == 309 && !full.captureFailed, "no capacity eviction on finite retention")
+        full.pauseAndLock()
+        check(full.historyBytes == 0, "locking resets usage")
+        full.unlock(.login)
+        try await waitForUnlock(full)
+        check(try full.clips.count == 309 && full.historyBytes == diskBytes(), "large records reload with exact sizes")
+        full.delete(full.clips.last!)
+        check(try full.clips.count == 308 && full.historyBytes == diskBytes(), "delete subtracts encrypted bytes")
+        full.clear()
+        check(try full.clips.count == 2 && full.historyBytes == diskBytes(), "clear preserves pins and their bytes")
         print("PASS — \(checks) checks. No user clipboard, login keychain or persistent vault accessed.")
     }
 

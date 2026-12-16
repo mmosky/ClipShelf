@@ -337,11 +337,13 @@ private struct History: View {
             Spacer()
             if !m.shortcutOK {
                 Button("快捷键冲突") { m.page = .settings }
-            } else if m.capacityBlocked {
-                Button("历史空间不足", systemImage: "exclamationmark.triangle") { m.page = .settings }
-                    .foregroundStyle(.orange).help(m.capacityHint)
+            } else if m.captureFailed {
+                Button("记录写入失败", systemImage: "exclamationmark.triangle") { m.page = .settings }
+                    .foregroundStyle(.orange).help("请检查磁盘空间和写入权限，然后重新复制。")
             } else if m.permission == .ask || m.permission == .alwaysDeny {
                 Button("允许读取剪贴板…") { m.page = .settings }
+            } else {
+                HistoryUsage(m: m).foregroundStyle(.secondary).font(.callout)
             }
         }.padding(.horizontal,21).padding(.bottom,12)
     }
@@ -506,13 +508,12 @@ private struct Preferences: View {
                             }.help("在系统设置中搜索「剪贴板」，为 ClipShelf 选择「始终允许」")
                         }
                     }
+                    if m.captureFailed {
+                        Label("上次记录写入失败，请检查磁盘空间和写入权限后重新复制。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
                     LabeledContent("历史记录") {
-                        if m.capacityBlocked {
-                            Label("空间不足", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.orange).help(m.capacityHint)
-                        }
-                        Text("\(m.clips.count) 条").monospacedDigit()
-                            .help("最多 \(Vault.maxItems) 条 · 合计 \(Vault.maxBytes / 1_048_576) MiB · 单条 \(Vault.maxItem / 1_048_576) MiB")
+                        HistoryUsage(m: m)
                         Button("清除未置顶…", role: .destructive) { m.confirmClear = true }.disabled(!m.clips.contains { !$0.pinned })
                     }
                 }
@@ -538,5 +539,16 @@ private struct Preferences: View {
         } message: {
             Text("将先验证原钥匙串密钥，再移除本机指纹解锁文件。历史记录和原密钥会保留。")
         }
+    }
+}
+
+private struct HistoryUsage: View {
+    @ObservedObject var m: Shelf
+
+    var body: some View {
+        let size = m.historyBytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: Int64(m.historyBytes), countStyle: .file)
+        Text("共 \(m.clips.count) 条 · \(size)")
+            .monospacedDigit()
+            .help("全部已加载记录的加密文件大小，包含识别文字和元数据，不含原始文件。")
     }
 }

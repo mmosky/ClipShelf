@@ -50,14 +50,18 @@ final class Shelf: ObservableObject {
     ) {
         didSet { UserDefaults.standard.set(backgroundOpacity, forKey: PanelLayout.opacityKey) }
     }
-    @Published private(set) var capacityBlocked = false {
-        didSet { if oldValue != capacityBlocked { changed?() } }
+    @Published private(set) var captureFailed = false {
+        didSet { if oldValue != captureFailed { changed?() } }
     }
-    var capacityHint: String {
-        retention == .forever
-            ? "请删除部分记录，或调整保留期限。"
-            : "请取消部分置顶或删除记录。"
+    private var recordSizes: [UUID: Int] = [:]
+    @Published private(set) var historyBytes = 0
+
+    private func save(_ clip: Clip, in vault: Vault) throws {
+        let bytes = try vault.write(clip)
+        let previous = recordSizes.updateValue(bytes, forKey: clip.id) ?? 0
+        historyBytes += bytes - previous
     }
+
     @Published var autoPaste = !UserDefaults.standard.bool(forKey: "copyOnly") {
         didSet { UserDefaults.standard.set(!autoPaste, forKey: "copyOnly") }
     }
@@ -185,7 +189,9 @@ final class Shelf: ObservableObject {
                     UserDefaults.standard.removeObject(forKey: TouchUnlock.preference)
                     self.touchEnabled = false
                 }
-                if let (clips, bad) = history {
+                if let (clips, bad, sizes) = history {
+                    self.recordSizes = sizes
+                    self.historyBytes = sizes.values.reduce(0, +)
                     self.fresh = false
                     self.vault = store
                     self.clips = clips
@@ -232,7 +238,9 @@ final class Shelf: ObservableObject {
         thumbnails.clear()
         thumbnails = ThumbnailCache()
         vault = nil
-        capacityBlocked = false
+        captureFailed = false
+        recordSizes = [:]
+        historyBytes = 0
         clips = []
         selection = nil
         query = ""
@@ -282,7 +290,6 @@ final class Shelf: ObservableObject {
     func setRetention(_ value: Retention) {
         guard let vault, retention != value else { return }
         retention = value
-        capacityBlocked = false
         UserDefaults.standard.set(value.rawValue, forKey: Retention.key)
         cleanUp(in: vault, now: .now)
     }
@@ -307,18 +314,15 @@ final class Shelf: ObservableObject {
         if let bundle = app.id, skip.contains(bundle) { return }
         guard let body = clipboard.read(), count == clipboard.changeCount() else { return }
         do {
-            let (clip,drop) = try Vault.plan(body, source: app.name ?? "未知来源", in: clips, retention: retention)
-            try vault.write(clip)
-            if capacityBlocked && !clips.contains(where: { $0.id == clip.id }) { capacityBlocked = false }
+            let clip = Vault.capture(body, source: app.name ?? "未知来源", in: clips)
+            try save(clip, in: vault)
+            if captureFailed { captureFailed = false }
             clips.removeAll { $0.id == clip.id }
             clips.insert(clip, at: 0)
             clips.sort(by: Clip.ordered)
-            if !drop.isEmpty { remove(drop, from: vault) }
             if selection == nil { firstMatch() }
             if case .image(let data,_) = body, clip.ocr.isEmpty { recognize(data, id: clip.id) }
-        } catch VaultFailure.size { message = "单条内容超过 32 MB，未保存。" }
-        catch VaultFailure.full { capacityBlocked = true }
-        catch { message = "写入加密库失败，请检查磁盘空间和权限。" }
+        } catch { captureFailed = true }
     }
     private func recognize(_ data: Data, id: UUID) {
         guard jobs[id] == nil else { return }
@@ -332,7 +336,7 @@ final class Shelf: ObservableObject {
                 var clip = self.clips[idx]
                 clip.ocr = text
                 do {
-                    try vault.write(clip)
+                    try self.save(clip, in: vault)
                     self.clips[idx] = clip
                     if self.selection == nil { self.firstMatch() }
                 } catch { self.message = "未能保存图片识别结果。" }
@@ -357,9 +361,8 @@ final class Shelf: ObservableObject {
         var value = clips[i]
         value.pinned.toggle()
         do {
-            try vault.write(value)
+            try save(value, in: vault)
             clips[i] = value
-            if !value.pinned && retention != .forever { capacityBlocked = false }
             clips.sort(by: Clip.ordered)
             if !visible.contains(where: { $0.id == selection }) { firstMatch() }
         } catch { message = "无法更新置顶状态。" }
@@ -367,11 +370,11 @@ final class Shelf: ObservableObject {
     private func remove(_ records: [Clip], from vault: Vault) {
         let removed = vault.deleteRecords(records)
         for id in removed {
+            historyBytes -= recordSizes.removeValue(forKey: id) ?? 0
             jobs.removeValue(forKey: id)?.cancel()
             thumbnails.discard(id)
         }
         clips.removeAll { removed.contains($0.id) }
-        if !removed.isEmpty { capacityBlocked = false }
         if let selection, removed.contains(selection) { firstMatch() }
         if removed.count != records.count { message = "部分记录未能删除，请检查文件权限。" }
     }

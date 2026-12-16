@@ -109,9 +109,9 @@ final class ClipApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDe
         NSApp.mainMenu = bar
     }
     private func status() {
-        let symbol = !m.unlocked ? "lock.doc" : m.capacityBlocked ? "exclamationmark.triangle" : "list.clipboard"
+        let symbol = !m.unlocked ? "lock.doc" : m.captureFailed ? "exclamationmark.triangle" : "list.clipboard"
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "ClipShelf")
-        let state = !m.unlocked ? " · 等待解锁" : m.capacityBlocked ? " · 历史空间不足" : ""
+        let state = !m.unlocked ? " · 等待解锁" : m.captureFailed ? " · 上次记录写入失败" : ""
         item.button?.toolTip = "ClipShelf" + state + "   " + (m.shortcutOK ? m.shortcut.label : "快捷键冲突")
     }
     func menuNeedsUpdate(_ menu: NSMenu) {

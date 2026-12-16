@@ -81,10 +81,9 @@ enum Retention: Int, CaseIterable {
     }
 }
 
-enum VaultFailure: Error { case invalid, damaged, random, size, full, keychain }
+enum VaultFailure: Error { case invalid, damaged, random, keychain }
 
 struct Vault {
-    static let maxBytes = 256 * 1024 * 1024, maxItem = 32 * 1024 * 1024, maxItems = 300
     static let marker = Data("ClipShelf/key-check/v1".utf8)
     let folder: URL
     let key: SymmetricKey
@@ -136,8 +135,8 @@ struct Vault {
     }
     private func path(_ id: UUID) -> URL { folder.appendingPathComponent(id.uuidString + ".clip") }
     private func binding(_ id: UUID) -> Data { Data(("ClipShelf/clip/v1/" + id.uuidString).utf8) }
-    func write(_ clip: Clip) throws {
-        guard clip.body.size <= Self.maxItem else { throw VaultFailure.size }
+    @discardableResult
+    func write(_ clip: Clip) throws -> Int {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let encrypted = try Self.seal(encoder.encode(clip), key, aad: binding(clip.id))
@@ -145,6 +144,7 @@ struct Vault {
         // The atomic writer and its temporary file only ever receive ciphertext.
         try encrypted.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return encrypted.count
     }
     func delete(_ id: UUID) throws { try FileManager.default.removeItem(at: path(id)) }
     // Only drop successfully deleted ciphertext from memory. Other records can be retried.
@@ -158,42 +158,34 @@ struct Vault {
         }
         return removed
     }
-    func read(_ id: UUID) throws -> Clip {
+    func read(_ id: UUID) throws -> Clip { try readRecord(id).clip }
+    private func readRecord(_ id: UUID) throws -> (clip: Clip, bytes: Int) {
         let url = path(id)
-        let attr = try url.resourceValues(forKeys: [.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
-        guard attr.isRegularFile == true, attr.isSymbolicLink == false,
-              (attr.fileSize ?? Int.max) < Self.maxItem + 4*1024*1024 else { throw VaultFailure.damaged }
-        let data = try Self.open(Data(contentsOf: url), key, aad: binding(id))
+        let attr = try url.resourceValues(forKeys: [.isRegularFileKey,.isSymbolicLinkKey])
+        guard attr.isRegularFile == true, attr.isSymbolicLink == false else { throw VaultFailure.damaged }
+        let encrypted = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try Self.open(encrypted, key, aad: binding(id))
         let clip = try PropertyListDecoder().decode(Clip.self, from: data)
         guard clip.id == id else { throw VaultFailure.damaged }
-        return clip
+        return (clip, encrypted.count)
     }
-    func load() throws -> ([Clip], Int) {
+    func load() throws -> (clips: [Clip], failures: Int, sizes: [UUID: Int]) {
+        var sizes: [UUID: Int] = [:]
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         var result: [Clip] = [], failures = 0
         for url in files where url.pathExtension == "clip" {
             guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
-                  let clip = try? autoreleasepool(invoking: { try read(id) }) else { failures += 1; continue }
-            result.append(clip)
+                  let record = try? autoreleasepool(invoking: { try readRecord(id) }) else { failures += 1; continue }
+            result.append(record.clip)
+            sizes[id] = record.bytes
         }
-        return (result.sorted(by: Clip.ordered), failures)
+        return (result.sorted(by: Clip.ordered), failures, sizes)
     }
-    static func plan(_ body: Payload, source: String, in clips: [Clip],
-                     retention: Retention = .month) throws -> (Clip, [Clip]) {
-        let size = body.size
-        guard size <= maxItem else { throw VaultFailure.size }
+    static func capture(_ body: Payload, source: String, in clips: [Clip]) -> Clip {
         var clip = clips.first { $0.body == body } ?? Clip(source: source, body: body)
         clip.date = Date()
         clip.source = source
-        var rest = clips.filter { $0.id != clip.id }.sorted(by: Clip.ordered)
-        var bytes = rest.reduce(size) { $0 + $1.body.size }
-        var evict: [Clip] = []
-        while rest.count >= maxItems || bytes > maxBytes {
-            guard retention != .forever, let old = rest.last, !old.pinned else { throw VaultFailure.full }
-            bytes -= old.body.size
-            evict.append(rest.removeLast())
-        }
-        return (clip, evict)
+        return clip
     }
 }
 
